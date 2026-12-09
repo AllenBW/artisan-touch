@@ -170,7 +170,7 @@ class SliderSection(QFrame):
         plus.setObjectName(f'touch_{key}_plus')
         plus.clicked.connect(lambda: self.nudge(self.step))
         for b in (minus, plus):
-            b.setMinimumWidth(int(round(16 * mm)))
+            b.setMinimumWidth(int(round(15 * mm))) # the value between them needs the room for three digits
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         value_row = QHBoxLayout()
         value_row.addWidget(minus)
@@ -225,7 +225,7 @@ class SliderSection(QFrame):
             QFrame#touch_{key} {{ border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; }}
             QFrame#touch_{key}[problem="true"] {{ border: 2px solid #e05a5a; }}
             QLabel#touch_{key}_title {{ font-size: {int(button_h * 0.42)}px; font-weight: bold; color: {color}; }}
-            QLabel#touch_{key}_value {{ font-size: {int(button_h * 0.74)}px; font-weight: bold; }}
+            QLabel#touch_{key}_value {{ font-size: {int(button_h * 0.7)}px; font-weight: bold; }}
             QLabel#touch_{key}_actual {{ font-size: {int(button_h * 0.32)}px; color: rgba(160,160,160,1); }}
             QLabel#touch_{key}_actual[problem="true"] {{ color: #e05a5a; font-weight: bold; }}
             QPushButton {{ min-height: {button_h}px; font-size: {int(button_h * 0.36)}px; border-radius: 6px; }}
