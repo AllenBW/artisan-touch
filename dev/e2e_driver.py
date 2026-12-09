@@ -509,6 +509,14 @@ class Driver:
             self.check(said.startswith('next: 40'), f"the drum's section says what the plan sets next ('{said}')")
             self.check(queue.startswith('THEN') and 'Drum 45 (plan)' in queue and 'Fan to 60 (plan)' in queue, f'what comes after is listed under the guide ({queue!r})')
 
+        # before START, AUTO does not arm: it is armed for the roast being recorded
+        def auto_not_before_start() -> None:
+            assist = the_assist()
+            self.tap(self.panel('assist_auto'), 'AUTO (before START)')
+            QApplication.processEvents()
+            self.check(not assist.auto_armed and not assist.auto_button.isChecked() and not assist.auto_button.runner.isActive(),
+                'AUTO does not arm before START')
+
         # AUTO: armed by a tap, it makes the plan's drum change at its moment after announcing it; a tap while the next
         # one is announced stops it, and that change is not made
         def auto_arm() -> None:
@@ -552,10 +560,15 @@ class Driver:
                 text = assist.auto_button.text().replace('\n', ' ')
                 self.record('auto_pending', text=text)
                 self.check('Drum 45 in' in text and 'tap to stop' in text, f'AUTO announces the next change with a countdown ({text})')
+                self.check(bool(assist.auto_button.property('announcing')), 'while a change is announced, AUTO looks different from armed')
                 self.tap(self.panel('assist_auto'), 'AUTO (stop)')
                 QApplication.processEvents()
                 self.check(not assist.auto_armed and not assist.auto_pending and not assist.auto_button.isChecked(),
                     'one tap on AUTO stops it: disarmed, and the change it had announced dropped')
+                self.tap(self.panel('assist_auto'), 'AUTO (second tap of a double tap)', touch=False)
+                QApplication.processEvents()
+                self.check(not assist.auto_armed and not assist.auto_button.isChecked(),
+                    'a second tap right after the stop does not arm AUTO again')
                 return True
             if time.time() - self.step_started > 45:
                 self.check(False, 'AUTO announces the next change with a countdown (none seen)')
@@ -876,6 +889,7 @@ class Driver:
             ('layout defaults', once(layout_defaults)),
             ('guide preheat', once(lambda: guide_check('preheat', 'Preheat', 'ET'))),
             ('panel places preheat', once(lambda: panel_places_check('in preheat'))),
+            ('auto before START', once(auto_not_before_start)),
             ('START', once(lambda: self.tap(aw.buttonSTARTSTOP, 'START', touch=False))),
             ('recording', wait(6)),
             ('show sliders', once(show_sliders)),

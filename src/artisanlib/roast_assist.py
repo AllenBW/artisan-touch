@@ -71,6 +71,8 @@ GUIDE_LINES: Final[int] = 7 # the guide's fixed height in lines: it never pushes
 QUEUE_LINES: Final[int] = 3 # what comes after the guide's next action: this many of them
 # AUTO: how long a change the app is about to make to the fan or the drum is announced before it is made. A tap on AUTO
 # in that time stops it and disarms; a tap on that control leaves the control to the operator
+AUTO_REARM_S: Final[float] = 2.0 # a tap this soon after the tap that stopped AUTO does not arm it again
+AUTO_NOTICE_S: Final[float] = 12.0 # how long the AUTO button says what it just did, or why it stopped itself
 AUTO_DELAY_S: Final[float] = 5.0
 # the roast marks in the order they are made, as one large button that always shows the next one:
 # (timeindex slot, label, what it starts, Artisan's own mark function, color)
@@ -92,9 +94,11 @@ GUIDE_ACCENT: Final[str] = '#3b8eea' # the guide's caption and edge: where to lo
 BUTTON_MM: Final[float] = 12.5
 AUTO_TIP: Final[str] = ('AUTO: while armed, the app sets the fan and the drum itself, at the moments of the plan\'s actions and of '
     'the background roast\'s moves. Each change is announced on this button for 5 seconds before it is made.\n\n'
-    'Tap to arm, tap again to stop: what was announced is then not made. A tap on a fan or drum button while a change to '
-    'it is announced leaves that control to you.\n\n'
-    'It switches itself off at DROP, at OFF and with every new roast. It never starts or stops a drive and cannot switch '
+    'Tap to arm (after START), tap again to stop: what was announced is then not made. A tap on a fan or drum button '
+    'while a change to it is announced leaves that control to you.\n\n'
+    'It makes only what becomes due while it is armed, and only values within the presets. It makes nothing while a '
+    'dialog is open. It switches itself off at DROP, at OFF, with every new roast, when a command to a drive is not '
+    'confirmed, and when the plan or the background roast changes. It never starts or stops a drive and cannot switch '
     'the heating elements.')
 # The guide has a fixed height, and with a plan's action it may have more to say than fits. guide_text() marks what can
 # go: between SPARE_FIRST and SPARE_END what goes first (a reference time, the general cue), between SPARE_NEXT and
@@ -220,7 +224,8 @@ class AutoButton(QPushButton):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor(255, 255, 255, 235))
+        # white on the armed button's orange; orange on the white it has while a change is announced
+        pen = QPen(QColor(ATTENTION) if self.property('announcing') else QColor(255, 255, 255, 235))
         pen.setWidthF(3.0)
         pen.setDashPattern([4.0, 4.0])
         pen.setDashOffset(-self.phase)
@@ -456,8 +461,13 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.auto_button.clicked.connect(self.toggle_auto)
         self.auto_button.setStyleSheet(f'QPushButton#assist_auto {{ min-height: {h}px; max-height: {h}px; font-size: {int(h * 0.27)}px;'
             ' border-radius: 6px; padding: 0px; }' + raised('QPushButton#assist_auto')
-            + f' QPushButton#assist_auto:checked {{ background: {ATTENTION}; color: white; font-weight: bold; }}')
+            + f' QPushButton#assist_auto:checked {{ background: {ATTENTION}; color: white; font-weight: bold; }}'
+            # a change is announced: white, so that 'about to act' does not look like 'armed'
+            ' QPushButton#assist_auto[announcing="true"]:checked { background: white; color: black; }')
         self.auto_text = ''
+        self.auto_stopped_at = 0.0 # when a tap last stopped AUTO (time.monotonic())
+        self.auto_fresh = False # armed since the last look at what is due
+        self.auto_notice:tuple[str, float] = ('', 0.0) # what AUTO just did or why it stopped, and until when it is shown
 
         # the next roast mark as one large button (CHARGE, DRY END, FIRST CRACK, DROP, COOL END), placed by the touch
         # panel under the guide; it replaces Artisan's row of small mark buttons under the graph
@@ -864,6 +874,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             self.update_cues()
         except Exception as e: # pylint: disable=broad-except
             _log.exception(e)
+            self.stop_auto('an error in the app') # never armed and not looking
 
     # The guide's text as it fits the guide's fixed height: all of it if it fits, else without what guide_text() marked
     # as spare, in two steps. Measured on the label itself, at the width it has
@@ -924,6 +935,8 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             self.todo = merged_actions(actions, cues, times)
             if self.todo_key is not None:
                 self.actions_reached, self.cue_noted, self.auto_done, self.auto_pending = {}, set(), set(), {}
+                if self.auto_armed and qmc.flagstart: # the list starts over: what is past would be due again, and made
+                    self.stop_auto('the plan or the background roast changed')
             self.todo_key = key
         return self.todo
 
@@ -943,16 +956,30 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
     # ---- AUTO: the app makes the list's fan and drum changes itself
 
     def toggle_auto(self, checked:bool = False) -> None:
-        if checked and not self.aw.qmc.flagon:
-            self.aw.sendmessage('AUTO is armed for a roast: switch the roaster ON first')
+        qmc = self.aw.qmc
+        if checked and not (qmc.flagon and qmc.flagstart and qmc.timeindex[6] <= 0):
+            # it is armed for the roast being recorded (a recording that starts finds it off)
+            self.aw.sendmessage('AUTO is armed during a roast: press START first')
             checked = False
+        elif checked and time.monotonic() - self.auto_stopped_at < AUTO_REARM_S:
+            # the second tap of a hurried or bounced double tap: the first one stopped it, and stopped it stays
+            self.aw.sendmessage('AUTO is off. Tap again to arm it')
+            checked = False
+        elif checked and any(section.problem for section in self.sections.values()):
+            self.aw.sendmessage('AUTO is not armed: the last fan or drum command was not confirmed')
+            checked = False
+        was_armed = self.auto_armed
         self.auto_armed = bool(checked)
         if not self.auto_armed:
+            if was_armed:
+                self.auto_stopped_at = time.monotonic()
             if self.auto_pending:
                 self.aw.sendmessage('AUTO stopped: nothing was changed')
             self.auto_done |= set(self.auto_pending) # what was announced is not announced again
             self.auto_pending = {}
         else:
+            self.auto_fresh = True
+            self.auto_notice = ('', 0.0)
             self.aw.sendmessage('AUTO armed: fan and drum follow the plan and the background roast until DROP. Tap AUTO to stop')
         self.show_auto()
 
@@ -961,20 +988,46 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.auto_pending = {}
         self.show_auto()
 
+    # AUTO stops itself, and says why: on the button for a while, and in Artisan's message line
+    def stop_auto(self, reason:str) -> None:
+        if self.auto_armed:
+            self.auto_notice = (f'AUTO STOPPED\n{reason}', time.monotonic() + AUTO_NOTICE_S)
+            self.aw.sendmessage(f'AUTO stopped: {reason}')
+            QApplication.beep()
+        self.disarm_auto()
+
+    # AUTO sets values within the presets of a control (20 to 120 for the fan): a move of the background roast outside
+    # them (the fan at 0 for a moment) is left to the operator
+    def auto_may_set(self, name:str, value:int) -> bool:
+        section = self.sections.get(name)
+        presets = list(getattr(section, 'preset_buttons', {}))
+        return section is not None and (not presets or min(presets) <= value <= max(presets))
+
     def show_auto(self, coming:str = '') -> None:
         if self.auto_button.isChecked() != self.auto_armed:
             self.auto_button.setChecked(self.auto_armed)
+        notice = self.auto_notice[0] if time.monotonic() < self.auto_notice[1] else ''
         if self.auto_pending:
-            first = min(self.auto_pending.values(), key=lambda p: p['at'])
-            left = max(0, int(round(first['at'] - time.monotonic())))
-            text = f"AUTO: {describe_sets(first['sets'], {})} in {left} s\ntap to stop"
+            # everything announced, as it will stand once made: of two changes to one control the later one
+            sets:dict[str, int] = {}
+            for pending in sorted(self.auto_pending.values(), key=lambda p: p['at']):
+                sets.update(pending['sets'])
+            left = max(0, int(round(min(p['at'] for p in self.auto_pending.values()) - time.monotonic())))
+            text = f"AUTO: {describe_sets(sets, {})} in {left} s\ntap to stop"
         elif self.auto_armed:
-            text = 'AUTO ARMED · tap to stop' + (f'\nnext: {coming}' if coming else '\nnothing to set yet')
+            text = 'AUTO ARMED · tap to stop' + (f'\n{notice}' if notice else f'\nnext: {coming}' if coming else '\nnothing to set yet')
         else:
-            text = 'AUTO off\ntap to let fan and drum follow'
+            text = notice or 'AUTO off\ntap to let fan and drum follow'
         if text != self.auto_text:
             self.auto_text = text
             self.auto_button.setText(text)
+        announcing = bool(self.auto_pending)
+        if bool(self.auto_button.property('announcing')) != announcing:
+            self.auto_button.setProperty('announcing', announcing)
+            style = self.auto_button.style()
+            if style is not None:
+                style.unpolish(self.auto_button)
+                style.polish(self.auto_button)
 
     # Every refresh while a roast is recorded: where each action of the list stands, shown on the control it sets (the
     # preset or element button to tap is outlined), in the list of what comes after the guide's next action, and, with
@@ -1023,10 +1076,27 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         # what comes after the action the guide names
         self.show_queue([f"{when(a, due, eta)} · {a['do']} ({a.get('from', 'plan')})" for _, a, due, eta in open_actions[1:]])
         # AUTO
-        if self.auto_armed:
+        problem = next((section.problem for section in self.sections.values() if section.problem), '')
+        if self.auto_armed and problem: # a drive that does not answer: nothing more is sent to it, and nothing is noted as made
+            self.stop_auto(problem)
+        elif self.auto_armed and (QApplication.activeModalWidget() is not None or not self.auto_button.isVisible()):
+            # a dialog is open over the panel, or the panel is hidden: AUTO can be neither seen nor stopped, so it makes
+            # nothing. What was announced is announced anew, in full, once the button is back
+            self.auto_pending = {}
+        elif self.auto_armed:
+            if self.auto_fresh: # AUTO makes what becomes due while it is armed: what was due before stays the operator's
+                self.auto_fresh = False
+                self.auto_done |= {i for i, action, due, _ in open_actions if due and action.get('sets')}
             for i, action, due, _ in open_actions:
                 if due and action.get('sets') and i not in self.auto_done and i not in self.auto_pending:
-                    self.auto_pending[i] = {'at': now + AUTO_DELAY_S, 'started': now, 'sets': dict(action['sets']), 'action': action}
+                    sets = {name: int(value) for name, value in action['sets'].items() if self.auto_may_set(name, int(value))}
+                    if len(sets) < len(action['sets']):
+                        self.add_note(f"[auto] left to you: {action['do']} ({action.get('from', 'plan')}, {action['at']}): outside the presets")
+                    if sets:
+                        self.auto_pending[i] = {'at': now + AUTO_DELAY_S, 'started': now, 'sets': sets, 'action': action}
+                        QApplication.beep() # look up: something is about to be set
+                    else:
+                        self.auto_done.add(i)
             for i in list(self.auto_pending):
                 pending = self.auto_pending[i]
                 for name in list(pending['sets']): # tapped since it was announced, or at that value already: the operator's
@@ -1042,6 +1112,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                     done = f"{describe_sets(pending['sets'], {})} ({pending['action'].get('from', 'plan')}, {pending['action']['at']})"
                     self.add_note(f'[auto] {done}')
                     self.aw.sendmessage(f'AUTO: {done}')
+                    self.auto_notice = (f"just set: {describe_sets(pending['sets'], {})}", now + AUTO_NOTICE_S)
                     self.auto_done.add(i)
                     del self.auto_pending[i]
         coming = next((f"{describe_sets(a['sets'], {})} {when(a, due, eta)}" for i, a, due, eta in open_actions
