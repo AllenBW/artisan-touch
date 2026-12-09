@@ -262,6 +262,27 @@ def scaled(plan:dict[str, Any], weight_g:float, medians:Callable[[float], dict[s
     return out
 
 
+def at_level(plan:dict[str, Any], level:int|None) -> dict[str, Any]:
+    """The plan for another roast level to drop at than its own (the target chosen in the roast setup): a copy with that
+    level, and the plan's level named as the other one in its cues and actions ('Drop at City' becomes 'Drop at City+').
+    'level_from' names the plan's own level. The plan itself if the level is its own, or none is chosen."""
+    if level is None or not 0 <= level < len(ROAST_LEVELS) or plan.get('level') == level:
+        return plan
+    out = dict(plan, level=level)
+    if 'level' in plan:
+        own, new = ROAST_LEVELS[plan['level']], ROAST_LEVELS[level]
+        # the level's name as a whole: 'City' is not the City in 'Full City' or 'City+'
+        pattern = re.compile(r'(?<![\w+])' + re.escape(own) + r'(?![\w+])' if own[-1] != '+' else r'(?<![\w+])' + re.escape(own) + r'(?!\w)')
+        if own == 'City':
+            pattern = re.compile(r'(?<!Full )(?<![\w+])City(?![\w+])')
+        if 'cues' in plan:
+            out['cues'] = {phase: pattern.sub(new, cue) for phase, cue in plan['cues'].items()}
+        if 'actions' in plan:
+            out['actions'] = [dict(action, do=pattern.sub(new, action['do'])[:ACTION_MAX]) for action in plan['actions']]
+        out['level_from'] = own
+    return out
+
+
 def summary(plan:dict[str, Any]) -> str:
     """The plan on one line: 'DRY 5:45 · FC 8:45 · drop 11:00 · City'."""
     parts = [f'{label} {mmss(plan[key])}' for label, key in (('DRY', 'dry_time'), ('FC', 'fcs_time'), ('drop', 'drop_time')) if key in plan]
@@ -289,7 +310,7 @@ def describe(plan:dict[str, Any]) -> list[str]:
     if 'drop_time' in plan:
         targets.append(f"DROP {mmss(plan['drop_time'])}")
     if 'level' in plan:
-        targets.append(f"at {ROAST_LEVELS[plan['level']]}")
+        targets.append(f"at {ROAST_LEVELS[plan['level']]}" + (f" (chosen; the plan has {plan['level_from']})" if plan.get('level_from') else ''))
     if targets:
         lines.append('Plan: ' + ' · '.join(targets))
     for phase in PHASES:

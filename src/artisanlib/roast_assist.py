@@ -47,7 +47,7 @@ from PyQt6.QtGui import QResizeEvent, QFont, QFontMetrics
 from PyQt6.QtWidgets import (QApplication, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QDialog, QComboBox, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QButtonGroup)
 
-from artisanlib.bean_plans import (ACTION_ETA_SHOWN, BeanPlans, default_path as bean_plans_path, describe as describe_plan,
+from artisanlib.bean_plans import (ACTION_ETA_SHOWN, BeanPlans, at_level, default_path as bean_plans_path, describe as describe_plan,
     next_action, note as plan_note_text, outcome as plan_outcome, save_lesson, scaled as scaled_plan, summary as plan_summary)
 from artisanlib.element_lanes import ELEMENTS, ELEMENTS_EVENT_TYPE, ElementLanes, state_text
 from artisanlib.roast_history import RoastHistory, normalize_bean
@@ -765,13 +765,20 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
 
     # the plan for the bean at the batch size set, {} if there is none: its times moved to that size by what the roast
     # history says of the two sizes (kept until the bean, the weight, the plans or the history change)
-    def plan_for(self, bean:str, weight_g:float) -> dict[str, Any]:
+    # and at the roast level chosen to drop at (the roast setup's target), if that is not the plan's own: the plan's text
+    # then names the level chosen. level: the level to use in place of the target set, eg. one tapped in the dialog
+    def plan_for(self, bean:str, weight_g:float, level:int|None = -1) -> dict[str, Any]:
         plan = self.plans.for_bean(bean)
         if plan is None:
             return {}
-        key = (id(plan), weight_g, len(self.history.entries))
+        if level == -1:
+            try:
+                level = self.aw.roastLevelTargetIndex()
+            except Exception: # pylint: disable=broad-except
+                level = None
+        key = (id(plan), weight_g, len(self.history.entries), level)
         if self.plan_cache is None or self.plan_cache[0] != key:
-            self.plan_cache = (key, scaled_plan(plan, weight_g, self.history.batch_size_medians))
+            self.plan_cache = (key, at_level(scaled_plan(plan, weight_g, self.history.batch_size_medians), level))
         return self.plan_cache[1]
 
     def refresh_tiles(self) -> None:
@@ -1078,24 +1085,25 @@ class RoastSetupDialog(QDialog):
 
     def target_tapped(self, _:Any = None) -> None:
         self.target_chosen = True
+        self.show_plan() # the plan's text names the level tapped
 
     # shows the plan for the bean chosen and takes its roast level (and, with no weight set yet, its batch size); as the
     # dialog opens, a target level set before is kept
     def update_plan(self, opening:bool = False) -> None:
         plan = self.assist.plans.for_bean(self.bean.currentText())
-        self.show_plan()
-        if plan is None:
-            return
-        if 'level' in plan and not self.target_chosen and not (opening and self.aw.roastLevelTargetIndex() is not None):
+        if plan is not None and 'level' in plan and not self.target_chosen and not (opening and self.aw.roastLevelTargetIndex() is not None):
             button = self.targets.button(plan['level'])
             if button is not None:
                 button.setChecked(True)
-        if 'weight_g' in plan and self.weight_value() <= 0:
+        if plan is not None and 'weight_g' in plan and self.weight_value() <= 0:
             self.set_weight(int(plan['weight_g']))
+        self.show_plan() # after the level and weight it may have set: the text is for those
 
     # the plan as it applies to the weight typed: its times are moved to another batch size than it was written for
     def show_plan(self) -> None:
-        plan = self.assist.plan_for(self.bean.currentText(), self.weight_value())
+        targets = getattr(self, 'targets', None) # the weight field is filled before the level buttons exist
+        chosen = targets.checkedId() if targets is not None else -1
+        plan = self.assist.plan_for(self.bean.currentText(), self.weight_value(), chosen if chosen >= 0 else None)
         self.plan.setText('\n'.join(describe_plan(plan)) if plan else '')
         self.plan.setVisible(bool(self.plan.text()))
 
