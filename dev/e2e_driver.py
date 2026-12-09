@@ -322,6 +322,15 @@ class Driver:
             if label is not None: # the guide's fixed height holds all it says
                 need = label.heightForWidth(label.width())
                 self.check(need <= label.height(), f'guide text fits its fixed height {phase} (needs {need} of {label.height()} px)')
+            # the value set for the fan and the drum is shown whole, also with three digits (120 was cut to '12(')
+            cut = []
+            for name in ('fan', 'drum'):
+                value = aw.findChild(QLabel, f'touch_{name}_value')
+                if value is not None:
+                    need = max(value.fontMetrics().horizontalAdvance(value.text()), value.fontMetrics().horizontalAdvance('120'))
+                    if need > value.width():
+                        cut.append(f'{name} {value.text()!r}: needs {need} of {value.width()} px')
+            self.check(not cut, f'fan and drum values are shown whole {phase}' + (f' ({"; ".join(cut)})' if cut else ''))
 
         def finish() -> None:
             self.check(qmc.timeindex[0] > -1, 'CHARGE marked')
@@ -452,6 +461,30 @@ class Driver:
             self.check(not outside and left_edge > aw.width() * 0.55, f'every roast button is in the panel on the right (panel from x={left_edge} of {aw.width()})'
                 + (f'; outside: {outside}' if outside else ''))
 
+        # View > Touch Controls on the Left mirrors the panel for the left hand, and back
+        def hand_check() -> None:
+            from artisanlib import touch_controls
+            controls = touch_controls._instance # noqa: SLF001
+            panel = controls.panel
+            menu = aw.viewMenu.actions() if aw.viewMenu is not None else []
+            self.check(controls.hand_action in menu and not controls.hand_action.isChecked(), 'View menu has the left-handed setting, off by default')
+            def where() -> tuple[int, int, int]:
+                QApplication.processEvents()
+                fan = self.panel('touch_fan_on')
+                guide = aw.findChild(QLabel, 'assist_guide')
+                return (panel.mapTo(aw, panel.rect().topLeft()).x(), fan.mapTo(aw, fan.rect().center()).x(),
+                    guide.mapTo(aw, guide.rect().center()).x())
+            before = where()
+            controls.hand_action.trigger()
+            left = where()
+            self.record('left_handed', right=before, left=left, window=aw.width())
+            self.check(left[0] < aw.width() * 0.05 and left[1] < left[2] < aw.width() * 0.45,
+                f'left-handed: the panel is left of the graph, fan and drum at the left edge (panel x={left[0]}, fan x={left[1]}, guide x={left[2]})')
+            self.shot('left-handed')
+            controls.hand_action.trigger()
+            after = where()
+            self.check(after == before and not controls.left_handed, f'and back: everything where it was ({before} -> {after})')
+
         # a tap on the guide opens the whole plan: targets, cues, lessons, and what there is to do in this roast
         def plan_dialog_check() -> None:
             guide = aw.findChild(QLabel, 'assist_guide')
@@ -481,6 +514,9 @@ class Driver:
         def auto_arm() -> None:
             assist = the_assist()
             self.check(not assist.auto_armed and 'off' in assist.auto_button.text(), f'AUTO is off until tapped ({assist.auto_button.text()!r})')
+            tip = assist.auto_button.toolTip()
+            self.check(all(w in tip for w in ('fan', 'drum', 'announced', 'Tap', 'DROP', 'elements')) and not assist.auto_button.runner.isActive(),
+                f'hovering over AUTO says what it does, and nothing moves on it while it is off ({len(tip)} characters)')
             self.auto_from = len(self.writes)
             self.auto_announced = False
             self.tap(self.panel('assist_auto'), 'AUTO')
@@ -489,6 +525,13 @@ class Driver:
             text = assist.auto_button.text().replace('\n', ' ')
             self.check(assist.auto_armed and assist.auto_button.isChecked() and 'ARMED' in text and 'Drum 40' in text,
                 f'AUTO is armed by one tap and says what it will set next ({text})')
+            phase = assist.auto_button.phase
+            until = time.time() + 0.4
+            while time.time() < until:
+                QApplication.processEvents()
+                time.sleep(0.02)
+            self.check(assist.auto_button.runner.isActive() and assist.auto_button.phase != phase,
+                f'while armed, the border of AUTO moves ({phase:.1f} -> {assist.auto_button.phase:.1f})')
 
         def auto_made() -> bool:
             assist = the_assist()
@@ -523,6 +566,7 @@ class Driver:
             assist = the_assist()
             self.check(assist.sections['drum'].setpoint() == 40 and not any(tuple(w[:3]) == (22, 8193, 450) for w in self.writes)
                 and not assist.auto_armed, 'the change AUTO had announced was not made after it was stopped')
+            self.check(not assist.auto_button.runner.isActive(), 'and nothing moves on AUTO once it is stopped')
 
         # the BEAN / IN / OUT tiles: each expected text in 'caption value' of a tile, shown in full (not cut short)
         def tiles_check(phase: str, *needles: str, attention: str | None = None) -> None:
@@ -750,9 +794,19 @@ class Driver:
         # View > Sliders shows them; the panel sets fan and drum. The test then shows them, to drag them as well
         def layout_defaults() -> None:
             from artisanlib import touch_controls
-            strip = getattr(touch_controls._instance, 'strip', None) # noqa: SLF001
-            self.check(strip is not None and aw.lcdFrame.isVisible() and aw.lcdFrame.parentWidget() is strip,
-                f'readings shown in the row under the top row (visible: {aw.lcdFrame.isVisible()})')
+            controls = touch_controls._instance # noqa: SLF001
+            row = getattr(controls, 'readings_row', None)
+            self.check(row is not None and aw.lcdFrame.isVisible() and aw.lcdFrame.parentWidget() is row
+                and controls.panel.isAncestorOf(row),
+                f'readings shown across the top of the panel (visible: {aw.lcdFrame.isVisible()})')
+            sizes = {name: (lcd.width(), lcd.height()) for name, lcd in (('ET', aw.lcd2), ('BT', aw.lcd3), ('dBT', aw.lcd5)) if lcd.isVisible()}
+            self.record('readings', sizes=sizes, row=row.width() if row is not None else 0, frame=aw.lcdFrame.width())
+            self.check(bool(sizes) and all(w >= 96 and h >= 44 for w, h in sizes.values()) and row is not None
+                and aw.lcdFrame.width() <= row.width(),
+                f'the readings are larger than Artisan has them (35 px tall, 80 wide) and fit the panel: {sizes} in {row.width() if row else 0} px')
+            legend = getattr(controls, 'legend', None)
+            self.check(legend is not None and legend.parentWidget() is aw.level1frame and legend.isVisible(),
+                'the legend is in the top row: no row of its own takes height from the graph')
             menu = aw.viewMenu.actions() if aw.viewMenu is not None else []
             self.check(aw.readingsAction not in menu and aw.readingsAction.shortcut().isEmpty(), 'no View > Readings, no shortcut X')
             self.check(not aw.sliderDock.isVisible() and aw.eventslidersflags == [0, 0, 0],
@@ -813,6 +867,7 @@ class Driver:
             ('roast setup', once(roast_setup)),
             ('layout off', once(lambda: layout_check('before ON'))),
             ('buttons on the right', once(buttons_right_check)),
+            ('left-handed', once(hand_check)),
             ('plan dialog', once(plan_dialog_check)),
             ('right element off before ON', once(lambda: self.tap(self.panel('assist_element_R'), 'element R'))),
             ('ON', once(lambda: self.tap(aw.buttonONOFF, 'ON'))),

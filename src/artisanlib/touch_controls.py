@@ -9,9 +9,9 @@
 # Also keeps the bottom of the window clear of an auto-hidden taskbar and offers a roast screen display preset.
 #
 # Also places the heating element buttons, the next roast mark (one large button instead of Artisan's row of mark
-# buttons under the graph) and the readings (Artisan's LCD column) in a row under the top row.
+# buttons under the graph) and the readings (Artisan's LCD column, enlarged) in the panel, and the legend in the top row.
 #
-# Configuration (QSettings group 'TouchControls'): enabled, step, bottomSafeMargin, presetVersion, layoutVersion
+# Configuration (QSettings group 'TouchControls'): enabled, step, bottomSafeMargin, presetVersion, layoutVersion, leftHanded
 
 # LICENSE
 # This program or module is free software: you can redistribute it and/or modify
@@ -38,7 +38,7 @@ from PyQt6.QtGui import QAction, QColor, QPainter, QPen, QPaintEvent, QPalette, 
 from PyQt6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QBoxLayout, QSizePolicy, QMessageBox, QScrollArea, QToolButton)
 
-from artisanlib.roast_assist import ATTENTION, GUIDE_ACCENT, RoastAssist, raised
+from artisanlib.roast_assist import ATTENTION, BUTTON_MM, GUIDE_ACCENT, RoastAssist, raised
 
 if TYPE_CHECKING:
     from artisanlib.main import ApplicationWindow # pylint: disable=unused-import
@@ -146,7 +146,7 @@ class SliderSection(QFrame):
         key = self.name.lower()
         self.setObjectName(f'touch_{key}')
 
-        button_h = int(round(10 * mm)) # at least 10 mm tall for reliable finger taps
+        button_h = int(round(BUTTON_MM * mm)) # tall for reliable finger taps: the panel has the room
         self.button_h = button_h
         self.style_color = ''
         self.apply_style()
@@ -180,12 +180,16 @@ class SliderSection(QFrame):
         presets = QGridLayout()
         presets.setSpacing(int(round(1.5 * mm)))
         self.preset_buttons:dict[int, QPushButton] = {}
-        for i, v in enumerate(config.get('presets', [])):
+        values = list(config.get('presets', []))
+        # one row of up to four, else two rows of equal length (six: three and three), so that the buttons fill the
+        # section's width with no empty place in the grid
+        per_row = len(values) if len(values) <= 4 else (len(values) + 1) // 2
+        for i, v in enumerate(values):
             b = QPushButton(str(v))
             b.setObjectName(f'touch_{key}_preset_{v}')
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.clicked.connect(lambda _=False, value=v: self.tapped(value))
-            presets.addWidget(b, i // 4, i % 4)
+            presets.addWidget(b, i // per_row, i % per_row)
             self.preset_buttons[int(v)] = b
 
         # Run / Stop share the title row, to keep the panel short enough for the screen
@@ -221,7 +225,7 @@ class SliderSection(QFrame):
             QFrame#touch_{key} {{ border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; }}
             QFrame#touch_{key}[problem="true"] {{ border: 2px solid #e05a5a; }}
             QLabel#touch_{key}_title {{ font-size: {int(button_h * 0.42)}px; font-weight: bold; color: {color}; }}
-            QLabel#touch_{key}_value {{ font-size: {int(button_h * 1.0)}px; font-weight: bold; }}
+            QLabel#touch_{key}_value {{ font-size: {int(button_h * 0.74)}px; font-weight: bold; }}
             QLabel#touch_{key}_actual {{ font-size: {int(button_h * 0.32)}px; color: rgba(160,160,160,1); }}
             QLabel#touch_{key}_actual[problem="true"] {{ color: #e05a5a; font-weight: bold; }}
             QPushButton {{ min-height: {button_h}px; font-size: {int(button_h * 0.36)}px; border-radius: 6px; }}
@@ -418,6 +422,8 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         settings.endGroup()
 
         mm = px_per_mm(aw)
+        self.mm = mm
+        self.readings_sized:tuple[int, int] = (0, 0) # the width and height the readings were last given
         # the panel scrolls when the screen is too short for it: its rows are never squeezed into each other
         self.panel = QScrollArea()
         self.panel.setObjectName('touchPanel')
@@ -435,9 +441,18 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         # under the top row, at the other end of the screen from the fan and the drum): on the left what the roast is
         # doing and what to do next (the guide, what comes after, the mark button, the elements, the tiles), on the
         # right the fan and the drum, with AUTO over them. The graph gives up the width of one column for it
-        columns = QHBoxLayout(content)
-        columns.setContentsMargins(int(mm), int(mm), int(mm), int(mm))
+        # Over the two columns, across the panel's whole width: the readings (ET, BT, the rate of rise, the extra
+        # channels), larger than Artisan has them. They were in a row of their own under the top row, which took its
+        # height from the graph over the whole width of the window
+        outer = QVBoxLayout(content)
+        outer.setContentsMargins(int(mm), int(mm), int(mm), int(mm))
+        outer.setSpacing(int(round(2 * mm)))
+        outer.addWidget(self.make_readings(mm))
+        columns = QHBoxLayout()
+        columns.setContentsMargins(0, 0, 0, 0)
         columns.setSpacing(int(round(2 * mm)))
+        outer.addLayout(columns, 1)
+        self.columns = columns
         self.sections = [SliderSection(aw, config, step, mm) for config in DEFAULT_SECTIONS
             if config['slider'] < len(aw.eventslidervisibilities) and aw.eventslidervisibilities[config['slider']]]
         by_name = {s.name.lower(): s for s in self.sections}
@@ -449,13 +464,13 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         left, right = QVBoxLayout(), QVBoxLayout()
         for column in (left, right):
             column.setContentsMargins(0, 0, 0, 0)
-            column.setSpacing(int(round(1.5 * mm)))
-        left.addWidget(self.assist.guide)
+            column.setSpacing(int(round(2 * mm)))
+        left.addWidget(self.assist.guide, 1) # the guide takes the height the column has left: no empty room under it
         left.addWidget(self.assist.queue)
         left.addWidget(self.assist.step_button)
         left.addWidget(self.assist.elements_bar)
         left.addWidget(self.assist.box)
-        left.addStretch(1) # nothing important at the bottom edge
+        self.inner_width = 2 * column_width + columns.spacing() # what the readings over the columns have
         right.addWidget(self.assist.auto_button)
         for s in self.sections:
             right.addWidget(s)
@@ -477,14 +492,17 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
             if config['slider'] < len(aw.eventsliderdescriptionscale) and aw.eventsliderfactors[config['slider']] == 10:
                 aw.eventsliderdescriptionscale[config['slider']] = config['label_scale']
 
-        # a second row right under the top row: the heating element buttons on the left, the readings (ET, BT, their
-        # RoR, the extra channels) side by side on the right. The readings were a column right of the graph (View >
-        # Readings): up here they take no width from the graph, and the top row keeps its room for the toolbar, the
-        # phase LCDs and the roast level. The row has a fixed height, so nothing in it ever resizes the graph
-        self.strip = self.make_strip(mm)
-        main_layout = aw.main_widget.layout()
-        if isinstance(main_layout, QBoxLayout):
-            main_layout.insertWidget(main_layout.indexOf(aw.level1frame) + 1, self.strip)
+        # what each line on the graph is: in the top row, in the room between the toolbar and the phase times, which was
+        # empty. It takes what is left there and asks for none
+        self.legend = GraphLegend(mm)
+        spacer = 0 # where the top row's stretch is: after the toolbar, which is put in later, at the front
+        for i in range(aw.level1layout.count()):
+            item = aw.level1layout.itemAt(i)
+            if item is not None and item.spacerItem() is not None:
+                spacer = i
+                break
+        aw.level1layout.insertWidget(spacer, self.legend, 1)
+        aw.level1layout.insertSpacing(spacer, int(round(4 * mm)))
         self.readings_always_on()
         if layout_version < LAYOUT_VERSION:
             self.apply_layout_defaults(layout_version)
@@ -492,6 +510,8 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
 
         # part of the main layout, right of the graph (a dock widget would be placed by the window state restored before)
         aw.midlayout.addWidget(self.panel)
+        self.left_handed = bool(QSettings().value('TouchControls/leftHanded', False, type=bool))
+        self.place_for_hand()
         self.panel.setVisible(self.enabled and bool(self.sections))
         self.show_panel_parts()
 
@@ -506,6 +526,10 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.action.triggered.connect(self.toggle)
         self.preset_action = QAction(QApplication.translate('Menu', 'Roast Screen Display Preset'), aw)
         self.preset_action.triggered.connect(lambda _=False: self.apply_display_preset())
+        self.hand_action = QAction(QApplication.translate('Menu', 'Touch Controls on the Left (left-handed)'), aw)
+        self.hand_action.setCheckable(True)
+        self.hand_action.setChecked(self.left_handed)
+        self.hand_action.triggered.connect(self.set_left_handed)
         self.ensure_menu()
 
         # keep the bottom rows out of the taskbar strip, also after the window was moved, resized or maximized
@@ -524,25 +548,18 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.timer.start(500)
         self.refresh()
 
-    # the row under the top row: the legend left, the readings right
-    def make_strip(self, mm:float) -> QFrame:
+    # the readings across the top of the panel: Artisan's LCD column turned on its side (the same LCDs, updated and
+    # clickable as before: curve on/off, tare), in a row of fixed height so that nothing under it ever moves
+    def make_readings(self, mm:float) -> QFrame:
         aw = self.aw
-        strip = QFrame()
-        strip.setObjectName('readingsStrip')
-        row = QHBoxLayout(strip)
-        margins = aw.level1layout.contentsMargins()
-        row.setContentsMargins(margins.left(), 0, margins.right() + int(round(2 * mm)), 0)
-        row.setSpacing(0)
-        # what each line on the graph is, in the room left of the readings; it takes what is left and asks for none
-        self.legend = GraphLegend(mm)
-        row.addSpacing(int(round(8 * mm))) # clear of the toolbar icons above
-        row.addWidget(self.legend, 1)
-        row.addSpacing(int(round(3 * mm)))
-        # Artisan's LCD column turned on its side: the same LCDs, updated and clickable (curve on/off, tare) as before
+        row = QFrame()
+        row.setObjectName('readingsRow')
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
         lcds = aw.lcdFrame.layout()
         if isinstance(lcds, QBoxLayout):
             lcds.setDirection(QBoxLayout.Direction.LeftToRight)
-            lcds.setSpacing(int(round(4 * mm)))
+            lcds.setSpacing(int(round(1.5 * mm)))
             lcds.setContentsMargins(0, 0, 0, 0)
             for i in range(lcds.count()):
                 item = lcds.itemAt(i)
@@ -550,20 +567,60 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 if w is not None:
                     lcds.setAlignment(w, Qt.AlignmentFlag.AlignVCenter)
         aw.midlayout.removeWidget(aw.lcdFrame)
-        aw.lcdFrame.setParent(strip)
+        aw.lcdFrame.setParent(row)
         aw.lcdFrame.setContentsMargins(0, 0, 0, 0)
         aw.lcdFrame.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
-        row.addWidget(aw.lcdFrame, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.strip_min_height = int(round(9 * mm)) + 2 * int(round(mm)) # the touch-sized element buttons
-        strip.setFixedHeight(max(self.strip_min_height, aw.lcdFrame.sizeHint().height()))
-        return strip
+        layout.addStretch(1)
+        layout.addWidget(aw.lcdFrame, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addStretch(1)
+        self.readings_height = int(round(15.5 * mm))
+        row.setFixedHeight(self.readings_height)
+        self.readings_row = row
+        return row
 
-    # fixed height, so that the graph below is never resized by what the row shows; it only follows the LCDs' own size
-    # (Config > Colors > LCDs, decimals, more extra channels)
-    def fit_strip(self) -> None:
-        height = max(self.strip_min_height, self.aw.lcdFrame.sizeHint().height())
-        if self.strip.height() != height:
-            self.strip.setFixedHeight(height)
+    # The readings larger than Artisan has them (35 px tall, 16 px a digit): as tall as the row allows, and as wide as
+    # the panel has room for the ones shown. Artisan sets their size anew when the decimals or the channels change, so
+    # this is looked at with every refresh and done again when it no longer holds
+    def size_readings(self) -> None:
+        aw = self.aw
+        lcds = [aw.lcd2, aw.lcd3, aw.lcd4, aw.lcd5, aw.lcd6, aw.lcd7, *aw.extraLCD1, *aw.extraLCD2]
+        shown = max(1, sum(1 for lcd in lcds if lcd.isVisible()))
+        spacing = int(round(1.5 * self.mm))
+        room = self.inner_width - (shown - 1) * spacing # the columns' width: the readings never widen the panel
+        width = max(80, min(int(round(30 * self.mm)), room // shown))
+        height = int(round(9.5 * self.mm))
+        if self.readings_sized == (width, height) and aw.lcd3.minimumWidth() == width and aw.lcd3.minimumHeight() == height:
+            return
+        self.readings_sized = (width, height)
+        for lcd in lcds:
+            lcd.setMinimumWidth(width)
+            lcd.setMaximumWidth(width)
+            lcd.setMinimumHeight(height)
+            lcd.setMaximumHeight(height)
+        for label in aw.lcdFrame.findChildren(QLabel):
+            font = label.font()
+            if font.pixelSize() != int(round(2.3 * self.mm)):
+                font.setPixelSize(int(round(2.3 * self.mm)))
+                label.setFont(font)
+
+    # Which side the panel is on. Right of the graph, with the fan and the drum at the screen's edge, suits the right
+    # hand; View > 'Touch Controls on the Left' mirrors it for the left hand: the panel left of the graph, the fan and
+    # the drum at the left edge. QSettings TouchControls/leftHanded
+    def place_for_hand(self) -> None:
+        layout = self.aw.midlayout
+        layout.removeWidget(self.panel)
+        if self.left_handed:
+            layout.insertWidget(0, self.panel)
+        else:
+            layout.addWidget(self.panel)
+        self.columns.setDirection(QBoxLayout.Direction.RightToLeft if self.left_handed else QBoxLayout.Direction.LeftToRight)
+
+    def set_left_handed(self, on:bool = False) -> None:
+        self.left_handed = bool(on)
+        QSettings().setValue('TouchControls/leftHanded', self.left_handed)
+        if self.hand_action.isChecked() != self.left_handed:
+            self.hand_action.setChecked(self.left_handed)
+        self.place_for_hand()
 
     # the readings are always shown: View > Readings is gone, as is its shortcut X (a stray key press hid them)
     def readings_always_on(self) -> None:
@@ -619,7 +676,7 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         setattr(dashboard, 'show_dashboard', show_when_asked) # noqa: B010
 
     # the readings of the channels the panel shows itself (the fan and drum drives' actual speed) are left out of the
-    # readings row while the panel is shown: the same number three times over is noise while roasting
+    # readings while the panel is shown: the same number three times over is noise while roasting
     def hide_duplicate_readings(self) -> None:
         aw = self.aw
         if self.panel.isHidden():
@@ -672,7 +729,7 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.keep_toolbar_compact()
         self.roast_toolbar()
         self.hide_duplicate_readings()
-        self.fit_strip()
+        self.size_readings()
         self.legend.set_items(self.legend_items())
         self.assist.refresh() # also records the element state at CHARGE when the panel is hidden
         if self.panel.isVisible():
@@ -734,11 +791,12 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
     def ensure_menu(self) -> None:
         menu = self.aw.viewMenu
         if menu is not None and self.aw.readingsAction in menu.actions():
-            menu.removeAction(self.aw.readingsAction) # the readings are always shown, in the row under the top row
+            menu.removeAction(self.aw.readingsAction) # the readings are always shown, across the top of the panel
         if menu is not None and self.action not in menu.actions():
             menu.addSeparator()
             menu.addAction(self.action)
             menu.addAction(self.preset_action)
+            menu.addAction(self.hand_action)
             for a in extra_menu_actions:
                 menu.addAction(a)
 

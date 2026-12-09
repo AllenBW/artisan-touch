@@ -50,13 +50,14 @@ Text typed into input fields is never recorded, only the fact that typing happen
 
 View → **Touch Controls**. It's for the sliders actually used while roasting (by default fan and drum):
 - **−/+ buttons and presets:** large −/+ buttons in fixed steps, one-tap presets, and run/stop. The actual drive speed is shown next to the setpoint. Every change goes through the slider, so the Modbus command and the event record are the same as moving the slider by hand.
-- **Row under the top row:** holds the element buttons, one large button for the next roast mark (in place of Artisan's row of mark buttons under the graph), and the readings (Artisan's LCD column, laid out sideways).
+- **In the panel too:** the element buttons, one large button for the next roast mark (in place of Artisan's row of mark buttons under the graph), and across its top the readings (Artisan's LCD column, laid out sideways and enlarged).
+- **Left-handed:** View → **Touch Controls on the Left (left-handed)** puts the panel left of the graph and mirrors its columns, so that fan and drum are at the screen's left edge.
 - **Layout defaults:** on first start the panel hides the sliders (the −/+ buttons replace them) and offers View → **Roast Screen Display Preset** (line widths, axis ranges, slider step). It also keeps the bottom of the window clear of an auto-hidden taskbar.
-- **Settings:** QSettings group `TouchControls` (enabled, step, bottomSafeMargin, presetVersion, layoutVersion).
+- **Settings:** QSettings group `TouchControls` (enabled, step, bottomSafeMargin, presetVersion, layoutVersion, leftHanded).
 
 ### What the screen tells apart
 
-- **Legend:** the row under the top row names every line on the graph, between the mark button and the readings: a sample of the line as it is drawn (thick, thin, dashed, stepped, a bar) in its colour, then its name. Three rows: this roast's curves, the background roast's (dashed, named after the roast: `#160 BT`, `#160 ΔBT`), and the fan, the drum and the elements.
+- **Legend:** the top row names every line on the graph, in the room between the toolbar and the phase times: a sample of the line as it is drawn (thick, thin, dashed, stepped, a bar) in its colour, then its name. Three rows: this roast's curves, the background roast's (dashed, named after the roast: `#160 BT`, `#160 ΔBT`), and the fan, the drum and the elements.
 - **Line colours:** the display preset (View → Roast Screen Display Preset, offered once after an update that changes it) gives BT, ET, the rate of rise, the first extra curve, the fan and the drum six colours that can be told apart pairwise, also with a red or green colour vision deficiency (`LINE_COLORS` in `touch_controls.py` says how they were checked; one set for a dark graph, one for a light one). A line has the same colour wherever it shows: its curve, the background roast's curve of the same kind, its LCD, and for fan and drum the steps on the graph and their section of the panel.
 - **What can be pressed looks raised** (a light edge above, a dark one below, pressed in while held): presets, −/+, Run/Stop, the mark button, the element buttons, the tiles and the dialogs' buttons. What only shows a value is flat: the guide, the value set, the readings. A tile carries a `›` in its corner, as it both shows a value and opens a dialog.
 - **Said once:** the value a drive reads back is shown under the value set only while the two differ (ramping, or not following) or a write failed; Artisan's own legend over the graph is off.
@@ -75,7 +76,7 @@ View → **Touch Controls**. It's for the sliders actually used while roasting (
 
 ## Roast assistant (touch panel)
 
-**Where things are.** Every button of the roast is in the panel right of the graph, in two columns. Left: the guide (with the time into the phase large), what comes after its next action, the mark button, the element buttons, the tiles and Charge / Tasting log / Ask agent. Right: AUTO, then fan and drum. The row under the top row has the legend and the readings, and Artisan's timer in the top row is enlarged.
+**Where things are.** Every button of the roast is in the panel right of the graph, in two columns. Left: the guide (with the time into the phase large), what comes after its next action, the mark button, the element buttons, the tiles and Charge / Tasting log / Ask agent. Right: AUTO, then fan and drum. Across the top of both columns: the readings (ET, BT, the rate of rise, the extra channels), about one and a half times the size Artisan has them. The legend is in the top row, where Artisan's timer is enlarged. Nothing has a row of its own over the graph, and the panel's columns are filled to the bottom: the buttons are 12.5 mm tall, the presets fill their rows (six in two rows of three, four in one row), and the guide takes the height its column has left.
 
 **Repeating a roast: cues.** What was done with the fan, the drum and the elements in the background roast is cued in this one (`artisanlib/roast_cues.py`):
 - **When a past move is due:** not at its time on the clock, as this roast runs a little faster or slower. After first crack: as long after first crack. From two minutes after CHARGE: at the bean temperature it was made at. Before that: at its time. The charge settings (the first 15 s) and what was done after DROP are not cued; moves within ten seconds of each other are one cue (`Fan 120, drum 50`).
@@ -89,7 +90,7 @@ View → **Touch Controls**. It's for the sliders actually used while roasting (
 - QSettings `RoastAssist/backgroundCues` = false turns the background's cues off (the plan's actions stay).
 
 **AUTO: the app makes the fan and drum changes.** Off until tapped, and off again with every roast.
-- **Arming:** tap AUTO (above fan and drum) once the roaster is ON. It turns orange and says `AUTO ARMED · tap to stop`, with the next change it will make.
+- **Arming:** tap AUTO (above fan and drum) once the roaster is ON. It turns orange and says `AUTO ARMED · tap to stop`, with the next change it will make, and a dashed white border runs around it for as long as it is armed: something that moves says it is running. Hovering over the button says what AUTO does and how it is stopped.
 - **What it does:** when an action or cue that sets the fan or the drum is due, it is announced for 5 seconds on the AUTO button (`AUTO: Drum 50 in 3 s`), then sent like a tap on the preset (confirmed write, event in the roast, `[auto] Drum 50 (#162, BT 140)` in the notes).
 - **Stopping:** a tap on AUTO disarms it and drops what was announced. A tap on a fan or drum button while a change to that control is announced leaves that control to you. It disarms itself at DROP, at OFF and when a recording starts.
 - **What it never does:** it does not start or stop the drives, does nothing before CHARGE or after DROP, and does not touch the elements (they are switched by hand; their cues stay cues).

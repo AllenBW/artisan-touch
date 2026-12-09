@@ -45,8 +45,8 @@ import threading
 from typing import Final, Any, TYPE_CHECKING, override
 from collections.abc import Callable
 
-from PyQt6.QtCore import Qt, QObject, QSettings, pyqtSignal
-from PyQt6.QtGui import QResizeEvent, QMouseEvent, QFont, QFontMetrics
+from PyQt6.QtCore import Qt, QObject, QRectF, QSettings, QSize, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QResizeEvent, QMouseEvent, QPaintEvent, QPainter, QPen, QFont, QFontMetrics
 from PyQt6.QtWidgets import (QApplication, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QDialog, QComboBox, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QButtonGroup)
 
@@ -68,7 +68,7 @@ _log: Final[logging.Logger] = logging.getLogger(__name__)
 FC_BT_DEFAULT: Final[float] = 188.0 # BT at first crack when no history is available
 WEIGHT_PRESETS: Final[list[int]] = [1200, 1400, 1800, 2000] # until the roast history has batch sizes of its own
 GUIDE_LINES: Final[int] = 7 # the guide's fixed height in lines: it never pushes the panel's buttons up or down
-QUEUE_LINES: Final[int] = 4 # what comes after the guide's next action: this many of them
+QUEUE_LINES: Final[int] = 3 # what comes after the guide's next action: this many of them
 # AUTO: how long a change the app is about to make to the fan or the drum is announced before it is made. A tap on AUTO
 # in that time stops it and disarms; a tap on that control leaves the control to the operator
 AUTO_DELAY_S: Final[float] = 5.0
@@ -87,6 +87,15 @@ MARK_LOCK_S: Final[float] = 6.0
 TARE_DEFAULT: Final[float] = 1246.0 # the FZ94 cooling container, until a weigh-out stores another weight
 ATTENTION: Final[str] = '#d9822b'
 GUIDE_ACCENT: Final[str] = '#3b8eea' # the guide's caption and edge: where to look for what to do next
+# the height of the panel's buttons in mm: the panel has the screen's whole height for its two columns, and a taller
+# button is a surer tap (it was 9 to 10 mm while everything shared one column)
+BUTTON_MM: Final[float] = 12.5
+AUTO_TIP: Final[str] = ('AUTO: while armed, the app sets the fan and the drum itself, at the moments of the plan\'s actions and of '
+    'the background roast\'s moves. Each change is announced on this button for 5 seconds before it is made.\n\n'
+    'Tap to arm, tap again to stop: what was announced is then not made. A tap on a fan or drum button while a change to '
+    'it is announced leaves that control to you.\n\n'
+    'It switches itself off at DROP, at OFF and with every new roast. It never starts or stops a drive and cannot switch '
+    'the heating elements.')
 # The guide has a fixed height, and with a plan's action it may have more to say than fits. guide_text() marks what can
 # go: between SPARE_FIRST and SPARE_END what goes first (a reference time, the general cue), between SPARE_NEXT and
 # SPARE_END what goes if that is not enough. The phase, the action and the countdowns always stay
@@ -181,6 +190,46 @@ class Tile(QPushButton):
         self.opens.move(self.width() - self.opens.width() - 5, 1)
 
 
+class AutoButton(QPushButton):
+    """The AUTO button. While it is armed (checked) a dashed white border runs around it: something that moves says
+    'this is running' where a colour alone says 'this is on', and it is seen from the corner of the eye."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.phase = 0.0
+        self.runner = QTimer(self)
+        self.runner.setInterval(70)
+        self.runner.timeout.connect(self.step)
+        self.toggled.connect(self.run)
+
+    def run(self, on:bool) -> None:
+        if on and not self.runner.isActive():
+            self.runner.start()
+        elif not on:
+            self.runner.stop()
+        self.update()
+
+    def step(self) -> None:
+        self.phase = (self.phase + 1.5) % 24
+        self.update()
+
+    @override
+    def paintEvent(self, a0:QPaintEvent|None) -> None: # pylint: disable=invalid-name
+        super().paintEvent(a0)
+        if not self.isChecked():
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(255, 255, 255, 235))
+        pen.setWidthF(3.0)
+        pen.setDashPattern([4.0, 4.0])
+        pen.setDashOffset(-self.phase)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(4.5, 4.5, -4.5, -4.5), 5, 5)
+        painter.end()
+
+
 class GuideLabel(QLabel):
     """The guide: flat text that says what to do next. A tap on it opens the whole plan, which the mark in its corner
     says (as on the tiles: it shows something and opens something)."""
@@ -188,6 +237,7 @@ class GuideLabel(QLabel):
     def __init__(self) -> None:
         super().__init__()
         self.on_tap:Callable[[], None]|None = None
+        self.floor = 0 # the least height: room for GUIDE_LINES lines
         self.opens = QLabel('plan ›', self)
         self.opens.setObjectName('assist_guide_opens')
         self.opens.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -203,6 +253,20 @@ class GuideLabel(QLabel):
         super().mouseReleaseEvent(ev)
         if self.on_tap is not None and ev is not None and self.rect().contains(ev.position().toPoint()):
             self.on_tap()
+
+    # To the layout the guide is a box of one least height that takes the room its column has left: what it says never
+    # changes its size, so nothing under it moves (heightForWidth() still answers, for fit_guide())
+    @override
+    def hasHeightForWidth(self) -> bool: # pylint: disable=invalid-name
+        return False
+
+    @override
+    def sizeHint(self) -> QSize: # pylint: disable=invalid-name
+        return QSize(0, self.floor)
+
+    @override
+    def minimumSizeHint(self) -> QSize: # pylint: disable=invalid-name
+        return QSize(0, self.floor)
 
 
 class PlanDialog(QDialog):
@@ -324,20 +388,21 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         if len(aw.qmc.showEtypes) > ELEMENTS_EVENT_TYPE:
             aw.qmc.showEtypes[ELEMENTS_EVENT_TYPE] = False
 
-        h = int(round(9 * mm)) # touch target height
+        h = int(round(BUTTON_MM * mm)) # touch target height
+        t = int(round(9 * mm)) # what the guide's text sizes are taken from: they do not grow with the buttons
         self.guide = GuideLabel()
         self.guide.on_tap = self.open_plan
         self.guide.setObjectName('assist_guide')
         self.guide.setWordWrap(True)
         # wraps within the width the panel's controls give it, never widening the panel: a wider panel narrows the graph,
         # which Artisan then redraws in full, and the guide's lines change length with every reading
-        self.guide.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.guide.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.guide.setTextFormat(Qt.TextFormat.RichText)
         self.guide.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        guide_px = int(h * 0.36)
+        guide_px = int(t * 0.38)
         # it says it is the guide, and what its targets are from: a caption in its top edge and a coloured left edge
         # (in the first roast with a plan it was not clear where the guidance was, nor that the box of text was it)
-        caption_px = int(h * 0.24)
+        caption_px = int(t * 0.24)
         caption_font = QFont(self.guide.font())
         caption_font.setPixelSize(caption_px)
         caption_font.setBold(True)
@@ -351,25 +416,27 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             f' QLabel#assist_guide_caption {{ font-size: {caption_px}px; font-weight: bold; color: {GUIDE_ACCENT}; padding: 0px;'
             ' border: none; background: transparent; }'
             ' QLabel#assist_guide[flash="true"] QLabel#assist_guide_caption { color: white; }'
-            f' QLabel#assist_guide_opens {{ font-size: {int(h * 0.30)}px; color: rgba(170,170,170,1); padding: 0px; border: none;'
+            f' QLabel#assist_guide_opens {{ font-size: {int(t * 0.30)}px; color: rgba(170,170,170,1); padding: 0px; border: none;'
             ' background: transparent; }')
         self.guide_caption = QLabel('GUIDE', self.guide)
         self.guide_caption.setObjectName('assist_guide_caption')
         self.guide_caption.setTextFormat(Qt.TextFormat.PlainText) # it names roasts and beans: never as markup
         self.guide_caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.guide_caption.move(int(mm) + 2 * edge, max(1, int(mm) // 2))
-        # a fixed height: in roast #161 the guide grew from two lines to five and back, and the preset buttons under it
-        # were up to 9 mm (nearly a button's height) from where they had been at their previous tap
+        # a height its text has no say in: in roast #161 the guide grew from two lines to five and back, and the preset
+        # buttons under it were up to 9 mm (nearly a button's height) from where they had been at their previous tap.
+        # It has room for GUIDE_LINES lines at the least, and takes what its column has left over (GuideLabel)
         font = QFont(self.guide.font())
         font.setPixelSize(guide_px)
         # the time in its first line is large: the time into the phase is what the next decision is made by
-        self.guide_time_px = int(h * 0.72)
+        self.guide_time_px = int(t * 0.8)
         big = QFont(font)
         big.setPixelSize(self.guide_time_px)
-        self.guide.setFixedHeight(caption_h + QFontMetrics(big).lineSpacing() + (GUIDE_LINES - 1) * QFontMetrics(font).lineSpacing()
+        self.guide.floor = (caption_h + QFontMetrics(big).lineSpacing() + (GUIDE_LINES - 1) * QFontMetrics(font).lineSpacing()
             + 2 * int(mm) + 4)
+        self.guide.setMinimumHeight(self.guide.floor)
         # what comes after the guide's next action, as a short list under it (flat: it shows, it is not pressed)
-        queue_px = int(h * 0.27)
+        queue_px = int(t * 0.29)
         self.queue = QLabel()
         self.queue.setObjectName('assist_queue')
         self.queue.setTextFormat(Qt.TextFormat.PlainText) # it names roasts: never as markup
@@ -381,16 +448,15 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.queue.setFixedHeight((QUEUE_LINES + 1) * QFontMetrics(queue_font).lineSpacing() + 2)
         self.queue_text = ''
         # AUTO: off until tapped, lit while armed, and one tap to stop (placed by the touch panel over fan and drum)
-        self.auto_button = QPushButton()
+        self.auto_button = AutoButton()
         self.auto_button.setObjectName('assist_auto')
         self.auto_button.setCheckable(True)
         self.auto_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.auto_button.setToolTip('AUTO: the app makes the fan and drum changes of the plan and the background roast')
+        self.auto_button.setToolTip(AUTO_TIP)
         self.auto_button.clicked.connect(self.toggle_auto)
         self.auto_button.setStyleSheet(f'QPushButton#assist_auto {{ min-height: {h}px; max-height: {h}px; font-size: {int(h * 0.27)}px;'
             ' border-radius: 6px; padding: 0px; }' + raised('QPushButton#assist_auto')
-            + f' QPushButton#assist_auto:checked {{ background: {ATTENTION}; color: white; font-weight: bold; border: 2px solid white;'
-            f' min-height: {h - 2}px; max-height: {h - 2}px; }}') # the wider border from its inside: nothing under it moves
+            + f' QPushButton#assist_auto:checked {{ background: {ATTENTION}; color: white; font-weight: bold; }}')
         self.auto_text = ''
 
         # the next roast mark as one large button (CHARGE, DRY END, FIRST CRACK, DROP, COOL END), placed by the touch
@@ -473,10 +539,10 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             QPushButton {{ min-height: {h}px; font-size: {int(h * 0.34)}px; border-radius: 6px; }}
             """ + raised() + f"""
             QPushButton#assist_charge, QPushButton#assist_tasting, QPushButton#assist_agent {{
-                font-size: {int(h * 0.27)}px; padding: 0px; }}
-            QLabel[objectName$="_caption"] {{ font-size: {int(h * 0.22)}px; color: rgba(160,160,160,1); }}
-            QLabel[objectName$="_value"] {{ font-size: {int(h * 0.36)}px; font-weight: bold; }}
-            QLabel[objectName$="_opens"] {{ font-size: {int(h * 0.30)}px; color: rgba(170,170,170,1); }}
+                font-size: {int(h * 0.25)}px; padding: 0px; }}
+            QLabel[objectName$="_caption"] {{ font-size: {int(t * 0.24)}px; color: rgba(160,160,160,1); }}
+            QLabel[objectName$="_value"] {{ font-size: {int(t * 0.40)}px; font-weight: bold; }}
+            QLabel[objectName$="_opens"] {{ font-size: {int(t * 0.30)}px; color: rgba(170,170,170,1); }}
             QPushButton#assist_setup, QPushButton#assist_weight_in, QPushButton#assist_weigh {{ border-width: 2px; }}
             QPushButton[attention="true"] {{ border: 2px solid {ATTENTION}; }}
             QPushButton[attention="true"] QLabel[objectName$="_value"] {{ color: {ATTENTION}; }}
