@@ -806,6 +806,7 @@ class Driver:
         # this build's layout: the readings in the row under the top row (no View > Readings), the sliders hidden until
         # View > Sliders shows them; the panel sets fan and drum. The test then shows them, to drag them as well
         def layout_defaults() -> None:
+            from PyQt6.QtCore import QRect
             from artisanlib import touch_controls
             controls = touch_controls._instance # noqa: SLF001
             row = getattr(controls, 'readings_row', None)
@@ -817,6 +818,9 @@ class Driver:
             self.check(bool(sizes) and all(w >= 96 and h >= 44 for w, h in sizes.values()) and row is not None
                 and aw.lcdFrame.width() <= row.width(),
                 f'the readings are larger than Artisan has them (35 px tall, 80 wide) and fit the panel: {sizes} in {row.width() if row else 0} px')
+            timer = QRect(aw.lcd1.mapTo(aw.level1frame, aw.lcd1.rect().topLeft()), aw.lcd1.size())
+            self.check(aw.level1frame.rect().contains(timer) and aw.lcd1.height() >= aw.lcd1.minimumHeight(),
+                f'the timer is shown whole in the top row ({timer.height()} px of {aw.lcd1.minimumHeight()} asked, row {aw.level1frame.height()} px)')
             legend = getattr(controls, 'legend', None)
             self.check(legend is not None and legend.parentWidget() is aw.level1frame and legend.isVisible(),
                 'the legend is in the top row: no row of its own takes height from the graph')

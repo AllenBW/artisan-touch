@@ -487,6 +487,10 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         aw.lcd1.setMinimumHeight(int(round(11 * mm)))
         aw.lcd1.setMaximumHeight(int(round(12 * mm)))
         aw.lcd1.setMinimumWidth(int(round(36 * mm)))
+        # the top row is as tall as the timer needs: at Artisan's 65 px the enlarged digits lost their bottom segment
+        # (02:20 read as 'ПР:2П')
+        margins = aw.level1layout.contentsMargins()
+        aw.level1frame.setFixedHeight(max(65, int(round(11 * mm)) + margins.top() + margins.bottom()))
         self.panel.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         for config in DEFAULT_SECTIONS:
             if config['slider'] < len(aw.eventsliderdescriptionscale) and aw.eventsliderfactors[config['slider']] == 10:
