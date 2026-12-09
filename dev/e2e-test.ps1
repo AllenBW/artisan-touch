@@ -78,9 +78,10 @@ if ($history) { reg add "$key\RoastAssist" /v historyFolder /t REG_SZ /d $histor
 # tastings go to the test folder, never to the real tasting log next to the roasts
 reg add "$key\RoastAssist" /v tastingLog /t REG_SZ /d (Join-Path $run 'tasting-log.jsonl') /f | Out-Null
 # roast plans of the test run, never the real plans next to the roasts: one for a bean with no roast yet (the roast
-# setup's checks) and one for the bean the test roasts, with an action for the guide to prompt (never due: BT 300)
+# setup's checks) and one for the bean the test roasts, with an action for the guide to prompt that is never due (BT
+# 300) and two drum changes early in the roast for AUTO: one it makes, one that is stopped while announced
 $plans = Join-Path $run 'bean-plans.json'
-Set-Content $plans -Encoding ascii -Value '{"plans": [{"bean": "E2E Plan Bean", "about": "A bean of the test run: a plan and no roast yet.", "weight_g": 1200, "charge_et": 185, "dry_time": "5:45", "fcs_time": "8:45", "fcs_bt": 188, "dev_time": "2:15", "level": "City", "cues": {"drying": "Keep all three elements on.", "development": "Drop as City shows."}, "lessons": [{"date": "2026-01-01", "roast": "#6", "text": "An older one."}, {"date": "2026-01-02", "roast": "#7", "text": "It ran fast."}]}, {"bean": "India Natural", "actions": [{"at": "BT 300", "do": "Fan to 60"}]}]}'
+Set-Content $plans -Encoding ascii -Value '{"plans": [{"bean": "E2E Plan Bean", "about": "A bean of the test run: a plan and no roast yet.", "weight_g": 1200, "charge_et": 185, "dry_time": "5:45", "fcs_time": "8:45", "fcs_bt": 188, "dev_time": "2:15", "level": "City", "cues": {"drying": "Keep all three elements on.", "development": "Drop as City shows."}, "lessons": [{"date": "2026-01-01", "roast": "#6", "text": "An older one."}, {"date": "2026-01-02", "roast": "#7", "text": "It ran fast."}]}, {"bean": "India Natural", "actions": [{"at": "BT 300", "do": "Fan to 60"}, {"at": "0:50", "do": "Drum 40"}, {"at": "1:00", "do": "Drum 45"}]}]}'
 reg add "$key\RoastAssist" /v beanPlans /t REG_SZ /d $plans /f | Out-Null
 # the roast archive commits to a throwaway repository with a local "remote", never to the real archive
 Remove-Item 'HKCU:\Software\artisan-scope\Artisan-E2E\RoastArchive' -Recurse -Force -ErrorAction SilentlyContinue

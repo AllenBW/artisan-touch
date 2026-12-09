@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from artisanlib.bean_plans import (BeanPlans, CUE_MAX, clean, describe, level_index, next_action, note, outcome, parse_at, save_lesson,
+from artisanlib.bean_plans import (BeanPlans, CUE_MAX, at_level, clean, describe, level_index, next_action, note, outcome, parse_at, save_lesson,
     scaled, seconds, summary)
 
 PLAN = {
@@ -219,3 +219,22 @@ def test_outcome_and_saving_lessons(tmp_path:Path) -> None:
     assert not save_lesson(str(path), 'Other', {'text': '   '})
     assert not save_lesson(str(tmp_path / 'missing.json'), 'Other', {'text': 'x'})
     assert not [p for p in tmp_path.iterdir() if p.suffix == '.tmp']
+
+
+def test_at_the_level_chosen() -> None:
+    plan = clean({**PLAN, 'cues': {'development': 'Drop at City, near 2:15. Not Full City.'}, 'actions': [{'at': 'first crack + 2:00', 'do': 'Drop at City'}]})
+    assert plan is not None
+    assert at_level(plan, None) is plan
+    assert at_level(plan, 1) is plan # its own level
+    assert at_level(plan, 9) is plan
+    plus = at_level(plan, 2)
+    assert plus['level'] == 2 and plus['level_from'] == 'City'
+    assert plus['cues']['development'] == 'Drop at City+, near 2:15. Not Full City.' # 'City' as a whole, not the one in 'Full City'
+    assert plus['actions'][0]['do'] == 'Drop at City+'
+    assert plan['cues']['development'].startswith('Drop at City,') and plan['level'] == 1 # the plan itself is untouched
+    assert summary(plus).endswith('City+')
+    assert describe(plus)[1].endswith('at City+ (chosen; the plan has City)')
+    # a plan that names no level says nothing a level chosen would change
+    no_level = clean({'bean': 'B', 'actions': [{'at': 'BT 300', 'do': 'Fan to 60'}]})
+    assert no_level is not None
+    assert at_level(no_level, 2) is no_level

@@ -64,7 +64,7 @@ import json
 import logging
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Final, Any
 
 from artisanlib.roast_history import normalize_bean
@@ -205,30 +205,38 @@ def clean(raw:dict[str, Any]) -> dict[str, Any]|None:
     return plan
 
 
-def next_action(actions:list[dict[str, Any]], t:float, bt:float|None, et:float|None, ror:float|None, marks:dict[str, float|None],
-        reached:dict[int, float]) -> tuple[str, dict[str, Any], float|None]|None:
+def due_in(action:dict[str, Any], t:float, bt:float|None, et:float|None, ror:float|None, marks:dict[str, float|None]) -> tuple[bool, float|None]:
+    """Whether an action is due at roast time t, and the seconds until it is (None if that cannot be told)."""
+    if action['kind'] in {'bt', 'et'}:
+        reading = bt if action['kind'] == 'bt' else et
+        if reading is None or t < ACTION_RISE_S:
+            return False, None
+        if reading >= action['value']:
+            return True, 0.0
+        return False, ((action['value'] - reading) / ror * 60 if action['kind'] == 'bt' and ror is not None and ror > 0.5 else None)
+    if action['kind'] == 'time':
+        return t >= action['value'], max(0.0, action['value'] - t)
+    base = 0.0 if action['mark'] == 'charge' else marks.get(action['mark'])
+    if base is None:
+        return False, None
+    return t >= base + action['offset'], max(0.0, base + action['offset'] - t)
+
+
+def next_action(actions:Sequence[dict[str, Any]], t:float, bt:float|None, et:float|None, ror:float|None, marks:dict[str, float|None],
+        reached:dict[int, float], settled:Callable[[dict[str, Any]], bool]|None = None) -> tuple[str, dict[str, Any], float|None]|None:
     """What the plan says to do now or next, at roast time t (seconds after CHARGE): ('now', action, 0) for ACTION_NOW_S
     from the moment an action is due, else ('next', action, seconds until it is due, None if that cannot be told),
     else None. marks: seconds after CHARGE of 'dry' and 'fcs' (None while not marked). reached: when each action (by
-    its index) was first due, kept by the caller for the roast and filled in here."""
+    its index) was first due, kept by the caller for the roast and filled in here. settled(action): whether what the
+    action says is already so (the fan at that speed, the element off): it is then not said, or no longer."""
     now:dict[str, Any]|None = None
     coming:tuple[dict[str, Any], float|None]|None = None
     for i, action in enumerate(actions):
-        due, eta = False, None
-        if action['kind'] in {'bt', 'et'}:
-            reading = bt if action['kind'] == 'bt' else et
-            if reading is not None and t >= ACTION_RISE_S:
-                due = reading >= action['value']
-                if not due and action['kind'] == 'bt' and ror is not None and ror > 0.5:
-                    eta = (action['value'] - reading) / ror * 60
-        elif action['kind'] == 'time':
-            due, eta = t >= action['value'], max(0.0, action['value'] - t)
-        else:
-            base = 0.0 if action['mark'] == 'charge' else marks.get(action['mark'])
-            if base is not None:
-                due, eta = t >= base + action['offset'], max(0.0, base + action['offset'] - t)
+        due, eta = due_in(action, t, bt, et, ror, marks)
         if i in reached or due:
             reached.setdefault(i, t)
+            if t - reached[i] <= ACTION_NOW_S and settled is not None and settled(action):
+                reached[i] = t - ACTION_NOW_S - 1 # done, or it was so already: its moment is over
             if now is None and t - reached[i] <= ACTION_NOW_S:
                 now = action
         elif coming is None:
@@ -265,8 +273,9 @@ def scaled(plan:dict[str, Any], weight_g:float, medians:Callable[[float], dict[s
 def at_level(plan:dict[str, Any], level:int|None) -> dict[str, Any]:
     """The plan for another roast level to drop at than its own (the target chosen in the roast setup): a copy with that
     level, and the plan's level named as the other one in its cues and actions ('Drop at City' becomes 'Drop at City+').
-    'level_from' names the plan's own level. The plan itself if the level is its own, or none is chosen."""
-    if level is None or not 0 <= level < len(ROAST_LEVELS) or plan.get('level') == level:
+    'level_from' names the plan's own level. The plan itself if the level is its own, none is chosen, or the plan names
+    no level (it then says nothing that a level chosen would change)."""
+    if level is None or not 0 <= level < len(ROAST_LEVELS) or plan.get('level') in {None, level}:
         return plan
     out = dict(plan, level=level)
     if 'level' in plan:

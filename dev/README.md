@@ -75,14 +75,34 @@ View → **Touch Controls**. It's for the sliders actually used while roasting (
 
 ## Roast assistant (touch panel)
 
-- **Guide** (top of the panel, with a blue edge and a caption that says what its targets are from: `GUIDE · plan`, `GUIDE · plan · times moved from 1200 g`, `GUIDE · vs #160`, `GUIDE · 45 roasts of this size`), updated every half second. It doesn't repeat what the screen shows elsewhere (the rate of rise is on the ΔBT reading, the roast time on the timer):
+**Where things are.** Every button of the roast is in the panel right of the graph, in two columns. Left: the guide (with the time into the phase large), what comes after its next action, the mark button, the element buttons, the tiles and Charge / Tasting log / Ask agent. Right: AUTO, then fan and drum. The row under the top row has the legend and the readings, and Artisan's timer in the top row is enlarged.
+
+**Repeating a roast: cues.** What was done with the fan, the drum and the elements in the background roast is cued in this one (`artisanlib/roast_cues.py`):
+- **When a past move is due:** not at its time on the clock, as this roast runs a little faster or slower. After first crack: as long after first crack. From two minutes after CHARGE: at the bean temperature it was made at. Before that: at its time. The charge settings (the first 15 s) and what was done after DROP are not cued; moves within ten seconds of each other are one cue (`Fan 120, drum 50`).
+- **The plan comes first:** where the bean's plan has an action for the fan, the drum or the elements, the background's moves of that control are not cued from that action's moment on.
+- **Where it shows:**
+  - the guide's `Next:` / `NOW:` line (the plan's actions and the cues are one list);
+  - `THEN`, the short list under the guide of what comes after;
+  - the control itself: the preset or element button to tap is outlined (dashed while it is coming, solid orange when it is due), and the line under the fan's or drum's value says `next: 50 · ~0:12`;
+  - a tap on the guide (`plan ›`) opens the whole plan, with everything there is to do in this roast in order.
+- **Doing something else:** a cue goes away once the control is at that value, and after 45 s if it is not. One that was not done is noted with the roast (`[cue] not done: Drum 50 (#162, BT 140)`).
+- QSettings `RoastAssist/backgroundCues` = false turns the background's cues off (the plan's actions stay).
+
+**AUTO: the app makes the fan and drum changes.** Off until tapped, and off again with every roast.
+- **Arming:** tap AUTO (above fan and drum) once the roaster is ON. It turns orange and says `AUTO ARMED · tap to stop`, with the next change it will make.
+- **What it does:** when an action or cue that sets the fan or the drum is due, it is announced for 5 seconds on the AUTO button (`AUTO: Drum 50 in 3 s`), then sent like a tap on the preset (confirmed write, event in the roast, `[auto] Drum 50 (#162, BT 140)` in the notes).
+- **Stopping:** a tap on AUTO disarms it and drops what was announced. A tap on a fan or drum button while a change to that control is announced leaves that control to you. It disarms itself at DROP, at OFF and when a recording starts.
+- **What it never does:** it does not start or stop the drives, does nothing before CHARGE or after DROP, and does not touch the elements (they are switched by hand; their cues stay cues).
+
+
+- **Guide** (top of the panel's left column, with a blue edge and a caption that says what its targets are from: `GUIDE · plan`, `GUIDE · plan · times moved from 1200 g`, `GUIDE · vs #160`, `GUIDE · 45 roasts of this size`), updated every half second. It doesn't repeat what the screen shows elsewhere (the rate of rise is on the ΔBT reading, the roast time on the timer):
   - preheat readiness against the charge ET (default 180 °C, with your median for this batch size)
   - phase times against the background roast
   - first-crack ETA from BT and rate of rise
   - what the bean's plan says to do next, with a countdown, and `NOW:` in orange when its moment has come (see Roast plans)
   - live development time and ratio against the drop window (20–25 %)
   - after DROP: the cool-down to ET 100 °C and a reminder to weigh out
-- **Elements Left / Center / Right** (left of the row under the top row, next to the next-mark button and the readings): tap when you switch an element on or off. There's no intensity, only on/off.
+- **Elements Left / Center / Right** (in the panel, under the mark button): tap when you switch an element on or off. There's no intensity, only on/off.
   - All three start **on** with every roast, since the roaster is never started otherwise: pressing ON resets them, and so does every START (also a second roast without OFF and ON in between).
   - Before the beans go in, the guide says so in orange if a button shows an element off.
   - The state is logged with the first reading of the recording ("at start: elements L+C+R on"), and every switch is logged as an event (event type "Elements": value 10 × elements on, description names which).

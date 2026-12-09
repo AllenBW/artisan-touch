@@ -29,6 +29,7 @@
 
 import re
 import sys
+import time
 import logging
 from typing import override, Final, Any, TYPE_CHECKING
 
@@ -37,7 +38,7 @@ from PyQt6.QtGui import QAction, QColor, QPainter, QPen, QPaintEvent, QPalette, 
 from PyQt6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QBoxLayout, QSizePolicy, QMessageBox, QScrollArea, QToolButton)
 
-from artisanlib.roast_assist import RoastAssist, raised
+from artisanlib.roast_assist import ATTENTION, GUIDE_ACCENT, RoastAssist, raised
 
 if TYPE_CHECKING:
     from artisanlib.main import ApplicationWindow # pylint: disable=unused-import
@@ -124,6 +125,8 @@ class SliderSection(QFrame):
         self.step = step
         self.labels:dict[str, str] = {state: str(config[state]) for state in ('on', 'off') if config.get(state)}
         self.pending:int|None = None # target shown while -/+ taps are being collected
+        self.touched = 0.0 # when the operator last tapped a button of this section (time.monotonic())
+        self.cue:tuple[int|None, str, bool] = (None, '', False) # the value a cue says to set, how it is said, whether it is due
         self.sending:bool = False # a write was sent and is not yet confirmed
         self.problem:str = '' # last write that was not confirmed
         # the value this panel last sent, while the roaster is on. The slider value itself follows the drive's readback
@@ -181,7 +184,7 @@ class SliderSection(QFrame):
             b = QPushButton(str(v))
             b.setObjectName(f'touch_{key}_preset_{v}')
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.clicked.connect(lambda _=False, value=v: self.set_now(value))
+            b.clicked.connect(lambda _=False, value=v: self.tapped(value))
             presets.addWidget(b, i // 4, i % 4)
             self.preset_buttons[int(v)] = b
 
@@ -225,6 +228,10 @@ class SliderSection(QFrame):
             """ + raised() + f"""
             QPushButton:disabled {{ color: rgba(128,128,128,0.6); }}
             QPushButton[active="true"] {{ background: {color}; color: white; border-color: {color}; }}
+            QPushButton[cue="next"] {{ border: 2px dashed {GUIDE_ACCENT}; min-height: {button_h - 2}px; }}
+            QPushButton[cue="now"] {{ border: 3px solid {ATTENTION}; min-height: {button_h - 4}px; }}
+            QLabel#touch_{key}_actual[cue="next"] {{ color: {GUIDE_ACCENT}; }}
+            QLabel#touch_{key}_actual[cue="now"] {{ color: {ATTENTION}; font-weight: bold; }}
             QPushButton#touch_{key}_on {{ background: rgba(40,160,70,0.85); color: white; }}
             QPushButton#touch_{key}_off {{ background: rgba(110,110,110,0.6); color: white; }}
             """)
@@ -264,7 +271,18 @@ class SliderSection(QFrame):
         return max(lo, min(hi, v))
 
     # -/+ : show the new target at once, send it when the taps stop
+    # a preset tapped by the operator (the app sets a value with set_now: AUTO, the charge preset)
+    def tapped(self, v:int) -> None:
+        self.touched = time.monotonic()
+        self.set_now(v)
+
+    # what a cue says to set this control to: the preset with that value is outlined (dashed while it is coming, solid
+    # when it is due), and the line under the value says it while that line has nothing else to say
+    def set_cue(self, value:int|None, text:str, due:bool) -> None:
+        self.cue = (value, text, due)
+
     def nudge(self, delta:int) -> None:
+        self.touched = time.monotonic()
         base = self.pending if self.pending is not None else self.setpoint()
         self.pending = self.clamp(int(round((base + delta) / self.step)) * self.step)
         self.refresh()
@@ -322,6 +340,7 @@ class SliderSection(QFrame):
         return None
 
     def run(self, state:str) -> None:
+        self.touched = time.monotonic()
         b = self.extra_button(self.labels[state])
         if b is not None:
             b.click() # runs the custom button's own action
@@ -360,6 +379,14 @@ class SliderSection(QFrame):
             # the same number it said the same thing twice
             actual = self.actual_value()
             text = f'actual {actual:.1f}' if actual is not None and self.aw.qmc.flagon and abs(actual - shown) >= 1 else ''
+        cue_value, cue_text, cue_due = self.cue
+        cue = ('now' if cue_due else 'next') if cue_value is not None else ''
+        said = '' # the line says the cue only when it has nothing of its own to say
+        if cue and not text:
+            text, said = cue_text, cue
+        self.set_property(self.actual, 'cue', said)
+        for v, b in self.preset_buttons.items():
+            self.set_property(b, 'cue', cue if v == cue_value else '')
         self.actual.setText(text)
         self.apply_style()
         self.set_property(self.actual, 'problem', 'true' if self.problem else 'false')
@@ -404,22 +431,47 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         viewport = self.panel.viewport()
         if viewport is not None:
             viewport.setAutoFillBackground(False)
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(int(mm), int(mm), int(mm), int(mm))
+        # Two columns, and every button of the roast in them (the element buttons and the mark button were in the row
+        # under the top row, at the other end of the screen from the fan and the drum): on the left what the roast is
+        # doing and what to do next (the guide, what comes after, the mark button, the elements, the tiles), on the
+        # right the fan and the drum, with AUTO over them. The graph gives up the width of one column for it
+        columns = QHBoxLayout(content)
+        columns.setContentsMargins(int(mm), int(mm), int(mm), int(mm))
+        columns.setSpacing(int(round(2 * mm)))
         self.sections = [SliderSection(aw, config, step, mm) for config in DEFAULT_SECTIONS
             if config['slider'] < len(aw.eventslidervisibilities) and aw.eventslidervisibilities[config['slider']]]
         by_name = {s.name.lower(): s for s in self.sections}
         fan, drum = by_name.get('fan'), by_name.get('drum')
         self.assist = RoastAssist(aw, mm, fan.set_now if fan is not None else None, drum.set_now if drum is not None else None,
-            (lambda: fan.run('on')) if fan is not None else None, (lambda: drum.run('on')) if drum is not None else None)
-        layout.addWidget(self.assist.guide)
+            (lambda: fan.run('on')) if fan is not None else None, (lambda: drum.run('on')) if drum is not None else None,
+            {name: s for name, s in by_name.items() if name in {'fan', 'drum'}})
+        column_width = int(round(52 * mm))
+        left, right = QVBoxLayout(), QVBoxLayout()
+        for column in (left, right):
+            column.setContentsMargins(0, 0, 0, 0)
+            column.setSpacing(int(round(1.5 * mm)))
+        left.addWidget(self.assist.guide)
+        left.addWidget(self.assist.queue)
+        left.addWidget(self.assist.step_button)
+        left.addWidget(self.assist.elements_bar)
+        left.addWidget(self.assist.box)
+        left.addStretch(1) # nothing important at the bottom edge
+        right.addWidget(self.assist.auto_button)
         for s in self.sections:
-            layout.addWidget(s)
-        layout.addWidget(self.assist.box)
-        layout.addStretch(1) # nothing important at the bottom edge
+            right.addWidget(s)
+        right.addStretch(1)
+        for column in (left, right):
+            holder = QFrame()
+            holder.setFixedWidth(column_width)
+            holder.setLayout(column)
+            columns.addWidget(holder)
         self.content = content
-        self.min_width = int(round(52 * mm))
+        self.min_width = 2 * column_width + int(round(2 * mm)) + 2 * int(mm)
         self.fit_width()
+        # the roast's time is read from across the room: Artisan's timer, larger
+        aw.lcd1.setMinimumHeight(int(round(11 * mm)))
+        aw.lcd1.setMaximumHeight(int(round(12 * mm)))
+        aw.lcd1.setMinimumWidth(int(round(36 * mm)))
         self.panel.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
         for config in DEFAULT_SECTIONS:
             if config['slider'] < len(aw.eventsliderdescriptionscale) and aw.eventsliderfactors[config['slider']] == 10:
@@ -472,7 +524,7 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.timer.start(500)
         self.refresh()
 
-    # the row under the top row: element buttons left, readings right
+    # the row under the top row: the legend left, the readings right
     def make_strip(self, mm:float) -> QFrame:
         aw = self.aw
         strip = QFrame()
@@ -481,13 +533,9 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         margins = aw.level1layout.contentsMargins()
         row.setContentsMargins(margins.left(), 0, margins.right() + int(round(2 * mm)), 0)
         row.setSpacing(0)
-        row.addWidget(self.assist.elements_bar, 0, Qt.AlignmentFlag.AlignVCenter)
-        row.addSpacing(int(round(6 * mm)))
-        row.addWidget(self.assist.step_button, 0, Qt.AlignmentFlag.AlignVCenter) # fixed width: the readings never move
-        # what each line on the graph is, in the room between the mark button and the readings; it takes what is
-        # left and asks for none
+        # what each line on the graph is, in the room left of the readings; it takes what is left and asks for none
         self.legend = GraphLegend(mm)
-        row.addSpacing(int(round(3 * mm)))
+        row.addSpacing(int(round(8 * mm))) # clear of the toolbar icons above
         row.addWidget(self.legend, 1)
         row.addSpacing(int(round(3 * mm)))
         # Artisan's LCD column turned on its side: the same LCDs, updated and clickable (curve on/off, tare) as before
@@ -708,8 +756,6 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
     def show_panel_parts(self) -> None:
         aw = self.aw
         on = not self.panel.isHidden()
-        self.assist.elements_bar.setVisible(on)
-        self.assist.step_button.setVisible(on)
         aw.markButtonsOnPanel = on
         aw.lowerbuttondialog.setVisible(bool(aw.qmc.flagstart) and not on)
 

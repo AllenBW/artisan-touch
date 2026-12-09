@@ -26,7 +26,7 @@ os.chdir(REPO / 'src')
 
 from PyQt6.QtCore import Qt, QPoint, QPointF, QTimer, QEvent # noqa: E402
 from PyQt6.QtGui import QMouseEvent, QPointingDevice, QPointingDeviceUniqueId, QInputDevice # noqa: E402
-from PyQt6.QtWidgets import QApplication, QWidget, QSlider, QStyle, QStyleOptionSlider # noqa: E402
+from PyQt6.QtWidgets import QAbstractButton, QApplication, QWidget, QSlider, QStyle, QStyleOptionSlider # noqa: E402
 from pymodbus.client import ModbusTcpClient # noqa: E402
 
 # roast time (s) of the scripted actions, matching the simulator's curve (DRY 329 s, FCs 540 s, DROP 680 s)
@@ -121,7 +121,9 @@ class Driver:
     def tap(self, widget: QWidget, name: str, touch: bool = True) -> None:
         device = self.touch if touch else self.mouse
         center = widget.rect().center()
-        self.record('tap', target=name, text=getattr(widget, 'text', lambda: '')().replace('\n', ' '), device='TouchScreen' if touch else 'Mouse')
+        # the text as the interaction log has it: a button's, none for any other widget (a label's text is not logged)
+        text = widget.text().replace('\n', ' ') if isinstance(widget, QAbstractButton) else ''
+        self.record('tap', target=name, text=text, device='TouchScreen' if touch else 'Mouse')
         self.send(widget, QEvent.Type.MouseButtonPress, center, device, Qt.MouseButton.LeftButton)
         self.send(widget, QEvent.Type.MouseButtonRelease, center, device, Qt.MouseButton.NoButton)
 
@@ -260,8 +262,8 @@ class Driver:
             assist.refresh()
             buttons = [b.isChecked() for b in assist.element_buttons]
             texts = [b.text().replace('\n', ' ') for b in assist.element_buttons]
-            strip = getattr(touch_controls._instance, 'strip', None) # noqa: SLF001
-            in_top_row = strip is not None and assist.elements_bar.parentWidget() is strip # the row under the top row
+            panel = getattr(touch_controls._instance, 'panel', None) # noqa: SLF001
+            in_top_row = panel is not None and panel.isAncestorOf(assist.elements_bar) # in the panel, with every other button
             # the buttons stay where they are while their time text changes (a moving target is easy to miss)
             places = [b.mapTo(aw, b.rect().topLeft()).x() for b in assist.element_buttons]
             self.element_places = getattr(self, 'element_places', None) or places
@@ -432,6 +434,95 @@ class Driver:
             self.check(str(qmc.palette['bt']) in preset and str(qmc.palette['et']) in preset and str(qmc.EvalueColor[0]) in preset
                 and qmc.BTbacklinestyle == '--',
                 f"display preset set the line colours and the dashed background ({qmc.palette['bt']}, {qmc.palette['et']}, {qmc.EvalueColor[0]})")
+
+        def the_assist() -> Any:
+            from artisanlib import touch_controls
+            return touch_controls._instance.assist # noqa: SLF001
+
+        # every button of the roast is in the panel on the right, in two columns: none is left of it
+        def buttons_right_check() -> None:
+            from artisanlib import touch_controls
+            panel = touch_controls._instance.panel # noqa: SLF001
+            assist = the_assist()
+            left_edge = panel.mapTo(aw, panel.rect().topLeft()).x()
+            names = ['assist_step', 'assist_auto', 'assist_setup', 'assist_charge', *[b.objectName() for b in assist.element_buttons],
+                'touch_fan_on', 'touch_drum_on']
+            outside = [n for n in names if not panel.isAncestorOf(self.panel(n)) or self.panel(n).mapTo(aw, self.panel(n).rect().topLeft()).x() < left_edge]
+            self.record('buttons_right', panel_left=left_edge, window=aw.width(), outside=outside)
+            self.check(not outside and left_edge > aw.width() * 0.55, f'every roast button is in the panel on the right (panel from x={left_edge} of {aw.width()})'
+                + (f'; outside: {outside}' if outside else ''))
+
+        # a tap on the guide opens the whole plan: targets, cues, lessons, and what there is to do in this roast
+        def plan_dialog_check() -> None:
+            guide = aw.findChild(QLabel, 'assist_guide')
+            self.tap(guide, 'guide (opens the plan)')
+            QApplication.processEvents()
+            dlg = aw.findChild(QDialog, 'assist_plan_dialog')
+            text = dlg.findChild(QLabel, 'plan_text').text() if dlg is not None else ''
+            self.record('plan_dialog', text=text[:400])
+            self.check(dlg is not None and 'India Natural' in text and 'BT 300: Fan to 60' in text and '0:50: Drum 40 (plan)' in text,
+                'a tap on the guide opens the plan, with what there is to do in this roast')
+            if dlg is not None:
+                layout_check('plan dialog', dlg)
+                self.tap(dlg.findChild(QPushButton, 'plan_close'), 'plan Close')
+                QApplication.processEvents()
+
+        # the next thing to set is said on the control (the line under the drum's value) and what follows is listed
+        def cue_check() -> None:
+            assist = the_assist()
+            drum = assist.sections['drum']
+            said, queue = drum.actual.text(), assist.queue.text()
+            self.record('cue', drum=said, queue=queue)
+            self.check(said.startswith('next: 40'), f"the drum's section says what the plan sets next ('{said}')")
+            self.check(queue.startswith('THEN') and 'Drum 45 (plan)' in queue and 'Fan to 60 (plan)' in queue, f'what comes after is listed under the guide ({queue!r})')
+
+        # AUTO: armed by a tap, it makes the plan's drum change at its moment after announcing it; a tap while the next
+        # one is announced stops it, and that change is not made
+        def auto_arm() -> None:
+            assist = the_assist()
+            self.check(not assist.auto_armed and 'off' in assist.auto_button.text(), f'AUTO is off until tapped ({assist.auto_button.text()!r})')
+            self.auto_from = len(self.writes)
+            self.auto_announced = False
+            self.tap(self.panel('assist_auto'), 'AUTO')
+            QApplication.processEvents()
+            assist.refresh()
+            text = assist.auto_button.text().replace('\n', ' ')
+            self.check(assist.auto_armed and assist.auto_button.isChecked() and 'ARMED' in text and 'Drum 40' in text,
+                f'AUTO is armed by one tap and says what it will set next ({text})')
+
+        def auto_made() -> bool:
+            assist = the_assist()
+            self.auto_announced = self.auto_announced or any('Drum 40' in str(p.get('action', {}).get('do')) for p in assist.auto_pending.values())
+            made = [w for w in self.writes[self.auto_from:] if tuple(w[:3]) == (22, 8193, 400)]
+            if made or time.time() - self.step_started > 45:
+                self.record('auto_made', writes=[list(w) for w in self.writes[self.auto_from:]], notes=str(qmc.roastingnotes)[-200:])
+                self.check(bool(made) and all(w[3] for w in made) and assist.sections['drum'].setpoint() == 40,
+                    'AUTO set the drum to 40 at its moment (plan, 0:50), and the write was confirmed')
+                self.check(self.auto_announced, 'AUTO announced the change before making it')
+                self.check('[auto] Drum 40 (plan, 0:50)' in str(qmc.roastingnotes), "what AUTO did is in the roast's notes")
+                return True
+            return False
+
+        def auto_announces_next() -> bool:
+            assist = the_assist()
+            if assist.auto_pending:
+                text = assist.auto_button.text().replace('\n', ' ')
+                self.record('auto_pending', text=text)
+                self.check('Drum 45 in' in text and 'tap to stop' in text, f'AUTO announces the next change with a countdown ({text})')
+                self.tap(self.panel('assist_auto'), 'AUTO (stop)')
+                QApplication.processEvents()
+                self.check(not assist.auto_armed and not assist.auto_pending and not assist.auto_button.isChecked(),
+                    'one tap on AUTO stops it: disarmed, and the change it had announced dropped')
+                return True
+            if time.time() - self.step_started > 45:
+                self.check(False, 'AUTO announces the next change with a countdown (none seen)')
+                return True
+            return False
+
+        def auto_stayed_stopped() -> None:
+            assist = the_assist()
+            self.check(assist.sections['drum'].setpoint() == 40 and not any(tuple(w[:3]) == (22, 8193, 450) for w in self.writes)
+                and not assist.auto_armed, 'the change AUTO had announced was not made after it was stopped')
 
         # the BEAN / IN / OUT tiles: each expected text in 'caption value' of a tile, shown in full (not cut short)
         def tiles_check(phase: str, *needles: str, attention: str | None = None) -> None:
@@ -676,8 +767,9 @@ class Driver:
             self.check(len(off) == 4, f'Pan/Zoom/Back/Forward take no taps while the roaster is on (greyed: {off})')
             self.check(not aw.qmc.backgroundeventsflag, "background roast's fan/drum event lines off")
             step = self.panel('assist_step')
-            self.check(step.isVisible() and step.parentWidget() is strip and not step.isEnabled(),
-                f"mark button in the row under the top row, waiting for START ({step.text()!r})")
+            from artisanlib import touch_controls
+            self.check(step.isVisible() and touch_controls._instance.panel.isAncestorOf(step) and not step.isEnabled(), # noqa: SLF001
+                f"mark button in the panel, waiting for START ({step.text()!r})")
         def show_sliders() -> None: # after START, which applies the sliders' visibility for recording
             self.check(not aw.sliderDock.isVisible(), 'sliders still hidden while recording')
             aw.showSliders(changeDefault=False)
@@ -720,6 +812,8 @@ class Driver:
             ('history indexed', wait(6)), # first scan of the roast folder runs in the background
             ('roast setup', once(roast_setup)),
             ('layout off', once(lambda: layout_check('before ON'))),
+            ('buttons on the right', once(buttons_right_check)),
+            ('plan dialog', once(plan_dialog_check)),
             ('right element off before ON', once(lambda: self.tap(self.panel('assist_element_R'), 'element R'))),
             ('ON', once(lambda: self.tap(aw.buttonONOFF, 'ON'))),
             ('sampling', wait(5)),
@@ -740,7 +834,8 @@ class Driver:
             ('wait charge', ensure_charge),
             ('to TP+60', until_roast(130)),
             ('elements after charge', once(lambda: elements_check('after CHARGE', [True, True, True], [1, 1, 1]))),
-            ('guide drying', once(lambda: guide_check('drying', 'Drying', 'DRY END at', 'Next: Fan to 60 at BT 300'))),
+            ('guide drying', once(lambda: guide_check('drying', 'Drying', 'DRY END at', 'Next: Drum 40'))),
+            ('cue on the control', once(cue_check)),
             ('legend', once(legend_check)),
             ('panel places drying', once(lambda: panel_places_check('while drying'))),
             ('fan 20', once(lambda: self.drag(aw.slider1, 'fan slider', 20))),
@@ -750,6 +845,11 @@ class Driver:
             ('agent ask 2', once(lambda: agent_ask(1))), # a follow-up: the whole conversation goes with it
             ('agent reply 2', agent_reply),
             ('agent close', once(agent_close)),
+            ('auto arm', once(auto_arm)),
+            ('auto sets drum', auto_made),
+            ('auto announces next', auto_announces_next),
+            ('auto stopped', wait(7)),
+            ('auto stayed stopped', once(auto_stayed_stopped)),
             ('to DRY', until_roast(DRY_AT)),
             ('DRY', once(lambda: mark_tap('DRY', 'DRY END', 1, double=True))),
             ('right element off', once(lambda: self.tap(self.panel('assist_element_R'), 'element R'))),

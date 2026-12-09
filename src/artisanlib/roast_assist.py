@@ -12,6 +12,9 @@
 #    opens the roast setup and the weigh-out
 #  - a roast setup dialog: name, bean, green weight and a background roast matched by bean and batch size
 #  - roast plans per bean (artisanlib/bean_plans.py): targets and cues for a bean before there is a roast of it
+#  - cues to repeat the background roast (artisanlib/roast_cues.py): its fan, drum and element moves, with the plan's
+#    actions, as one list of what to do next: in the guide, on the control to tap, as a short list of what comes after,
+#    and, with AUTO armed, done by the app for fan and drum
 #  - a weigh-out dialog that subtracts the stored weight of the cooling container
 #  - the tasting and grind-setting log (artisanlib/tasting_log.py)
 #
@@ -43,13 +46,15 @@ from typing import Final, Any, TYPE_CHECKING, override
 from collections.abc import Callable
 
 from PyQt6.QtCore import Qt, QObject, QSettings, pyqtSignal
-from PyQt6.QtGui import QResizeEvent, QFont, QFontMetrics
+from PyQt6.QtGui import QResizeEvent, QMouseEvent, QFont, QFontMetrics
 from PyQt6.QtWidgets import (QApplication, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QDialog, QComboBox, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QButtonGroup)
 
-from artisanlib.bean_plans import (ACTION_ETA_SHOWN, BeanPlans, at_level, default_path as bean_plans_path, describe as describe_plan,
-    next_action, note as plan_note_text, outcome as plan_outcome, save_lesson, scaled as scaled_plan, summary as plan_summary)
+from artisanlib.bean_plans import (ACTION_ETA_SHOWN, ACTION_NOW_S, BeanPlans, at_level, default_path as bean_plans_path,
+    describe as describe_plan, due_in, next_action, note as plan_note_text, outcome as plan_outcome, save_lesson, scaled as scaled_plan, summary as plan_summary)
 from artisanlib.element_lanes import ELEMENTS, ELEMENTS_EVENT_TYPE, ElementLanes, state_text
+from artisanlib.roast_cues import (ELEMENT_NAMES, background_cues, controls_of, describe as describe_sets, merged as merged_actions,
+    settled as cue_settled, time_on)
 from artisanlib.roast_history import RoastHistory, normalize_bean
 from artisanlib.roast_level import ROAST_LEVELS, ROAST_LEVEL_ETA_WARN, ROAST_LEVEL_ETA_SHOWN
 from artisanlib.tasting_log import TastingLog, TastingDialog, default_path as tasting_log_path
@@ -62,7 +67,11 @@ _log: Final[logging.Logger] = logging.getLogger(__name__)
 
 FC_BT_DEFAULT: Final[float] = 188.0 # BT at first crack when no history is available
 WEIGHT_PRESETS: Final[list[int]] = [1200, 1400, 1800, 2000] # until the roast history has batch sizes of its own
-GUIDE_LINES: Final[int] = 5 # the guide's fixed height in lines: it never pushes the panel's buttons up or down
+GUIDE_LINES: Final[int] = 7 # the guide's fixed height in lines: it never pushes the panel's buttons up or down
+QUEUE_LINES: Final[int] = 4 # what comes after the guide's next action: this many of them
+# AUTO: how long a change the app is about to make to the fan or the drum is announced before it is made. A tap on AUTO
+# in that time stops it and disarms; a tap on that control leaves the control to the operator
+AUTO_DELAY_S: Final[float] = 5.0
 # the roast marks in the order they are made, as one large button that always shows the next one:
 # (timeindex slot, label, what it starts, Artisan's own mark function, color)
 MARK_STEPS: Final[list[tuple[int, str, str, str, str]]] = [
@@ -172,13 +181,76 @@ class Tile(QPushButton):
         self.opens.move(self.width() - self.opens.width() - 5, 1)
 
 
+class GuideLabel(QLabel):
+    """The guide: flat text that says what to do next. A tap on it opens the whole plan, which the mark in its corner
+    says (as on the tiles: it shows something and opens something)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_tap:Callable[[], None]|None = None
+        self.opens = QLabel('plan ›', self)
+        self.opens.setObjectName('assist_guide_opens')
+        self.opens.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    @override
+    def resizeEvent(self, a0:QResizeEvent|None) -> None: # pylint: disable=invalid-name
+        super().resizeEvent(a0)
+        self.opens.adjustSize()
+        self.opens.move(self.width() - self.opens.width() - 6, 2)
+
+    @override
+    def mouseReleaseEvent(self, ev:QMouseEvent|None) -> None: # pylint: disable=invalid-name
+        super().mouseReleaseEvent(ev)
+        if self.on_tap is not None and ev is not None and self.rect().contains(ev.position().toPoint()):
+            self.on_tap()
+
+
+class PlanDialog(QDialog):
+    """The whole plan for the bean on the roaster, as it applies to this batch: what it is, its targets, the cue of each
+    phase, what was learned in earlier roasts, and everything there is to do in this roast in the order it comes up
+    (the plan's actions and the background roast's cues)."""
+
+    def __init__(self, aw:'ApplicationWindow', assist:'RoastAssist', mm:float) -> None:
+        super().__init__(aw)
+        self.setWindowTitle(QApplication.translate('Form Caption', 'Roast plan'))
+        self.setStyleSheet(touch_style(mm))
+        qmc = aw.qmc
+        bean = str(qmc.beans or '').strip()
+        plan = assist.plan_for(bean, assist.weight_in_g())
+        parts = [bean or 'No bean set: tap BEAN']
+        if plan:
+            parts += describe_plan({key: value for key, value in plan.items() if key != 'lessons'})
+            parts += [''] + [f"{', '.join(p for p in (lesson['roast'], lesson['date']) if p)}: {lesson['text']}" for lesson in plan.get('lessons', [])]
+        elif bean:
+            parts.append('No plan for this bean (plans are written in bean-plans.json in the roast folder).')
+        todo = assist.todo_list(plan)
+        if todo:
+            parts += ['', 'In this roast, in the order it comes up:'] + [f"  {a['at']}: {a['do']} ({a.get('from', 'plan')})" for a in todo]
+        text = QLabel('\n'.join(parts))
+        text.setObjectName('plan_text')
+        text.setTextFormat(Qt.TextFormat.PlainText) # read from files: never as markup
+        text.setWordWrap(True)
+        text.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        close = QPushButton(QApplication.translate('Button', 'Close'))
+        close.setObjectName('plan_close')
+        close.setDefault(True)
+        close.clicked.connect(self.accept)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(close)
+        layout = QVBoxLayout(self)
+        layout.addWidget(text, 1)
+        layout.addLayout(buttons)
+        self.resize(int(170 * mm), int(120 * mm))
+
+
 class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
     """Guide, element toggles, charge preset, roast setup, weigh-out and the tasting log for the touch panel."""
 
     tastingAdded = pyqtSignal(object) # a tasting added from a worker thread (the agent), handled on the GUI thread
 
     def __init__(self, aw:'ApplicationWindow', mm:float, set_fan:Callable[[int], None]|None, set_drum:Callable[[int], None]|None,
-            run_fan:Callable[[], None]|None = None, run_drum:Callable[[], None]|None = None) -> None:
+            run_fan:Callable[[], None]|None = None, run_drum:Callable[[], None]|None = None, sections:dict[str, Any]|None = None) -> None:
         super().__init__()
         self.tastingAdded.connect(self.tasting_saved)
         self.aw = aw
@@ -187,6 +259,9 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.set_drum = set_drum
         self.run_fan = run_fan
         self.run_drum = run_drum
+        # the panel's sections for the controls the app can set, by name ('fan', 'drum'): their set value, when they were
+        # last tapped, where a cue is marked, and how AUTO sets them
+        self.sections:dict[str, Any] = dict(sections or {})
         s = QSettings()
         s.beginGroup('RoastAssist')
         self.charge_et = float(s.value('chargeET', 180.0, type=float))
@@ -216,6 +291,13 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.action_shown:tuple[str, str] = ('', '') # the action the guide last showed, and whether as next or now
         self.action_flash_until = 0.0 # the guide blinks until then: an action's moment has come
         self.outcome_saved:tuple[str, str] = ('', '') # the roast and the outcome text last added to the plan's lessons
+        self.todo:list[dict[str, Any]] = [] # the plan's actions and the background roast's cues, in the order they come up
+        self.todo_key:Any = None # what self.todo was made from
+        self.cues_on = bool(QSettings().value('RoastAssist/backgroundCues', True, type=bool))
+        self.cue_noted:set[int] = set() # the cues whose moment passed and was looked at for the roast's notes
+        self.auto_armed = False # AUTO: the app makes the fan and drum changes of the list itself; armed per roast, by a tap
+        self.auto_pending:dict[int, dict[str, Any]] = {} # changes announced and not yet made, by the action's index
+        self.auto_done:set[int] = set() # actions AUTO has dealt with (made, or left to the operator)
         self.guide_html = '' # the guide's text as last shown: read by the assistant's tools from their own thread
         self.guide_basis = '' # what the guide's targets are from ('plan for 1800 g', 'vs #160', ...): shown in its caption
         self.plan_cache:tuple[Any, dict[str, Any]]|None = None # the plan scaled to the batch size, and what it was scaled for
@@ -243,7 +325,8 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             aw.qmc.showEtypes[ELEMENTS_EVENT_TYPE] = False
 
         h = int(round(9 * mm)) # touch target height
-        self.guide = QLabel()
+        self.guide = GuideLabel()
+        self.guide.on_tap = self.open_plan
         self.guide.setObjectName('assist_guide')
         self.guide.setWordWrap(True)
         # wraps within the width the panel's controls give it, never widening the panel: a wider panel narrows the graph,
@@ -267,7 +350,9 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             f' background: {ATTENTION}; color: white; }}'
             f' QLabel#assist_guide_caption {{ font-size: {caption_px}px; font-weight: bold; color: {GUIDE_ACCENT}; padding: 0px;'
             ' border: none; background: transparent; }'
-            ' QLabel#assist_guide[flash="true"] QLabel#assist_guide_caption { color: white; }')
+            ' QLabel#assist_guide[flash="true"] QLabel#assist_guide_caption { color: white; }'
+            f' QLabel#assist_guide_opens {{ font-size: {int(h * 0.30)}px; color: rgba(170,170,170,1); padding: 0px; border: none;'
+            ' background: transparent; }')
         self.guide_caption = QLabel('GUIDE', self.guide)
         self.guide_caption.setObjectName('assist_guide_caption')
         self.guide_caption.setTextFormat(Qt.TextFormat.PlainText) # it names roasts and beans: never as markup
@@ -277,20 +362,48 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         # were up to 9 mm (nearly a button's height) from where they had been at their previous tap
         font = QFont(self.guide.font())
         font.setPixelSize(guide_px)
-        self.guide.setFixedHeight(caption_h + GUIDE_LINES * QFontMetrics(font).lineSpacing() + 2 * int(mm) + 4)
+        # the time in its first line is large: the time into the phase is what the next decision is made by
+        self.guide_time_px = int(h * 0.72)
+        big = QFont(font)
+        big.setPixelSize(self.guide_time_px)
+        self.guide.setFixedHeight(caption_h + QFontMetrics(big).lineSpacing() + (GUIDE_LINES - 1) * QFontMetrics(font).lineSpacing()
+            + 2 * int(mm) + 4)
+        # what comes after the guide's next action, as a short list under it (flat: it shows, it is not pressed)
+        queue_px = int(h * 0.27)
+        self.queue = QLabel()
+        self.queue.setObjectName('assist_queue')
+        self.queue.setTextFormat(Qt.TextFormat.PlainText) # it names roasts: never as markup
+        self.queue.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.queue.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.queue.setStyleSheet(f'QLabel#assist_queue {{ font-size: {queue_px}px; color: rgba(190,190,190,1); padding: 0px {int(mm)}px; }}')
+        queue_font = QFont(self.queue.font())
+        queue_font.setPixelSize(queue_px)
+        self.queue.setFixedHeight((QUEUE_LINES + 1) * QFontMetrics(queue_font).lineSpacing() + 2)
+        self.queue_text = ''
+        # AUTO: off until tapped, lit while armed, and one tap to stop (placed by the touch panel over fan and drum)
+        self.auto_button = QPushButton()
+        self.auto_button.setObjectName('assist_auto')
+        self.auto_button.setCheckable(True)
+        self.auto_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.auto_button.setToolTip('AUTO: the app makes the fan and drum changes of the plan and the background roast')
+        self.auto_button.clicked.connect(self.toggle_auto)
+        self.auto_button.setStyleSheet(f'QPushButton#assist_auto {{ min-height: {h}px; max-height: {h}px; font-size: {int(h * 0.27)}px;'
+            ' border-radius: 6px; padding: 0px; }' + raised('QPushButton#assist_auto')
+            + f' QPushButton#assist_auto:checked {{ background: {ATTENTION}; color: white; font-weight: bold; border: 2px solid white;'
+            f' min-height: {h - 2}px; max-height: {h - 2}px; }}') # the wider border from its inside: nothing under it moves
+        self.auto_text = ''
 
         # the next roast mark as one large button (CHARGE, DRY END, FIRST CRACK, DROP, COOL END), placed by the touch
-        # panel in the row under the top row; it replaces Artisan's row of small mark buttons under the graph
+        # panel under the guide; it replaces Artisan's row of small mark buttons under the graph
         self.mark_lock_until = 0.0
         self.mark_done = ''
         self.mark_state:tuple[bool, ...] = ()
         self.step_button = QPushButton()
         self.step_button.setObjectName('assist_step')
         self.step_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.step_button.setFixedWidth(int(round(46 * mm)))
         self.step_button.clicked.connect(self.mark_next)
         self.step_button.setStyleSheet(f"""
-            QPushButton#assist_step {{ min-height: {h}px; max-height: {h}px; font-size: {int(h * 0.3)}px; font-weight: bold;
+            QPushButton#assist_step {{ min-height: {int(h * 1.5)}px; max-height: {int(h * 1.5)}px; font-size: {int(h * 0.38)}px; font-weight: bold;
                 border-radius: 6px; color: white; }}
             """ + raised('QPushButton#assist_step') + """
             QPushButton#assist_step:disabled { color: rgba(220,220,220,0.85); background: rgba(128,128,128,0.25);
@@ -300,21 +413,22 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 for _, label, _, _, color in MARK_STEPS))
         self.update_step_button()
 
-        # heating elements: a bar for the window's top row (placed by the touch panel), each button shows how long
-        # its element has been on or off
+        # heating elements: a row of the panel (placed by the touch panel), each button shows how long its element has
+        # been on or off; the one a cue says to switch is outlined
         self.element_buttons:list[QPushButton] = []
         self.elements_bar = QFrame()
         self.elements_bar.setObjectName('assist_elements_bar')
         self.elements_bar.setStyleSheet(f"""
             QLabel {{ font-size: {int(h * 0.3)}px; font-weight: bold; }}
             QPushButton {{ min-height: {h}px; max-height: {h}px; font-size: {int(h * 0.28)}px; border-radius: 6px; }}
-            """ + raised() + """
-            QPushButton:checked { background: rgba(224,90,60,0.9); color: white; }
+            """ + raised() + f"""
+            QPushButton:checked {{ background: rgba(224,90,60,0.9); color: white; }}
+            QPushButton[cue="next"] {{ border: 2px dashed {GUIDE_ACCENT}; min-height: {h - 2}px; max-height: {h - 2}px; }}
+            QPushButton[cue="now"] {{ border: 3px solid {ATTENTION}; min-height: {h - 4}px; max-height: {h - 4}px; }}
             """)
         elements_row = QHBoxLayout(self.elements_bar)
-        elements_row.setContentsMargins(int(round(8 * mm)), 0, 0, 0) # clear of the toolbar icons
+        elements_row.setContentsMargins(0, 0, 0, 0)
         elements_row.setSpacing(int(round(1.5 * mm)))
-        elements_row.addWidget(QLabel('ELEMENTS'))
         for i, (short, name) in enumerate(ELEMENTS):
             b = QPushButton()
             b.setObjectName(f'assist_element_{short}')
@@ -322,9 +436,8 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             b.setCheckable(True)
             b.setChecked(self.elements[i])
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setFixedWidth(int(round(26 * mm))) # the buttons never move as their time text changes
             b.toggled.connect(lambda on, idx=i: self.element_toggled(idx, on))
-            elements_row.addWidget(b)
+            elements_row.addWidget(b, 1) # a third of the row each: they never move as their time text changes
             self.element_buttons.append(b)
         self.update_element_buttons()
 
@@ -640,6 +753,9 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 self.actions_reached = {}
                 self.action_shown = ('', '')
                 self.outcome_saved = ('', '')
+                self.cue_noted = set()
+                self.auto_done = set()
+            self.disarm_auto() # AUTO is armed for one roast: a recording that starts or ends finds it off
             if qmc.flagstart: # every recording starts with all three on, also a second one without OFF and ON in between
                 self.set_elements([True] * len(ELEMENTS))
         # the element state goes into the roast with its first reading, so that the lanes cover the whole recording
@@ -659,7 +775,10 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             and not bool(self.guide.property('flash')))
         marked = self.guide_text()
         self.guide_html = re.sub(f'[{SPARE_FIRST}{SPARE_NEXT}{SPARE_END}]', '', marked) # all of it, for the agent
-        text = self.fit_guide(marked)
+        # the first time of the first line (the time into the phase, the drop time after the roast) is shown large
+        first, rest = (marked.split('<br>', 1) + [''])[:2] if '<br>' in marked else (marked, '')
+        first = re.sub(r'(\d+:\d\d)', rf'<span style="font-size:{self.guide_time_px}px"><b>\1</b></span>', first, count=1)
+        text = self.fit_guide(first + ('<br>' + rest if rest else ''))
         caption = 'GUIDE' + (f' · {self.guide_basis}' if self.guide_basis else '')
         if self.guide_caption.text() != caption:
             self.guide_caption.setText(self.guide_caption.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideRight,
@@ -675,6 +794,10 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 if style is not None:
                     style.unpolish(w)
                     style.polish(w)
+        try:
+            self.update_cues()
+        except Exception as e: # pylint: disable=broad-except
+            _log.exception(e)
 
     # The guide's text as it fits the guide's fixed height: all of it if it fits, else without what guide_text() marked
     # as spare, in two steps. Measured on the label itself, at the width it has
@@ -695,17 +818,17 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
     # says it too), else 'Next: Right element off at BT 175 · in ~0:45'
     def action_line(self, plan:dict[str, Any], t:float, bt:float|None, et:float|None, ror:float|None, dry:float|None, fcs:float|None,
             eta_shown:float = ACTION_ETA_SHOWN) -> str:
-        actions = plan.get('actions')
+        actions = self.todo_list(plan)
         if not actions:
             return ''
-        state = next_action(actions, t, bt, et, ror, {'dry': dry, 'fcs': fcs}, self.actions_reached)
+        state = next_action(actions, t, bt, et, ror, {'dry': dry, 'fcs': fcs}, self.actions_reached, self.is_settled)
         if state is None:
             return ''
         status, action, eta = state
         if status == 'now':
             if self.action_shown != (action['do'], 'now'):
                 self.action_flash_until = time.monotonic() + 8
-                self.aw.sendmessage(f"Plan: {action['do']} now ({action['at']})")
+                self.aw.sendmessage(f"{str(action.get('from', 'plan')).capitalize()}: {action['do']} now ({action['at']})")
             self.action_shown = (action['do'], 'now')
             return f'<br><span style="color:{ATTENTION}"><b>NOW: {html.escape(action["do"])}</b></span>'
         self.action_shown = (action['do'], 'next')
@@ -715,6 +838,177 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         when = f' at {html.escape(action["at"])}'
         return (f'<br>Next: {html.escape(action["do"])}' + (f'{SPARE_NEXT}{when}{SPARE_END}' if soon else when)
             + (f' · in <span style="{style}"><b>~{mmss(eta)}</b></span>' if soon else ''))
+
+    # The plan's actions and the background roast's cues as one list (artisanlib/roast_cues.py), made anew when the
+    # plan's actions or the background roast change. A list that changes during a roast starts over: what was due
+    # before is due again if it is not so yet
+    def todo_list(self, plan:dict[str, Any]) -> list[dict[str, Any]]:
+        qmc = self.aw.qmc
+        actions = plan.get('actions', [])
+        has_bg = bool(getattr(qmc, 'background', False)) and self.cues_on and len(qmc.timeB) > 2 and qmc.timeindexB[0] > -1
+        key = (tuple((a['at'], a['do']) for a in actions), str(qmc.backgroundpath) if has_bg else '', len(qmc.backgroundEvents) if has_bg else 0)
+        if key != self.todo_key:
+            cues:list[dict[str, Any]] = []
+            if has_bg:
+                bg = self.background_entry()
+                origin = f"#{bg['name'].split(' ')[0]}" if bg is not None else 'background'
+                cues = background_cues(qmc.timeB, qmc.temp2B, qmc.timeindexB, qmc.backgroundEvents, qmc.backgroundEtypes, qmc.backgroundEvalues,
+                    qmc.backgroundEStrings, {section.n: name for name, section in self.sections.items()}, ELEMENTS_EVENT_TYPE, origin)
+            times = [time_on(a, qmc.timeB, qmc.temp2B, qmc.timeindexB) if has_bg else None for a in actions]
+            self.todo = merged_actions(actions, cues, times)
+            if self.todo_key is not None:
+                self.actions_reached, self.cue_noted, self.auto_done, self.auto_pending = {}, set(), set(), {}
+            self.todo_key = key
+        return self.todo
+
+    def setpoints(self) -> dict[str, int|None]:
+        return {name: section.setpoint() for name, section in self.sections.items()}
+
+    # whether what an action says is already so: the fan and the drum at its values, the elements as it switches them
+    def is_settled(self, action:dict[str, Any]) -> bool:
+        return cue_settled(action, self.setpoints(), dict(zip(ELEMENT_NAMES, self.elements, strict=True)))
+
+    def add_note(self, text:str) -> None:
+        qmc = self.aw.qmc
+        notes = str(qmc.roastingnotes or '')
+        qmc.roastingnotes = (notes + '\n' if notes else '') + text
+        qmc.fileDirtySignal.emit()
+
+    # ---- AUTO: the app makes the list's fan and drum changes itself
+
+    def toggle_auto(self, checked:bool = False) -> None:
+        if checked and not self.aw.qmc.flagon:
+            self.aw.sendmessage('AUTO is armed for a roast: switch the roaster ON first')
+            checked = False
+        self.auto_armed = bool(checked)
+        if not self.auto_armed:
+            if self.auto_pending:
+                self.aw.sendmessage('AUTO stopped: nothing was changed')
+            self.auto_done |= set(self.auto_pending) # what was announced is not announced again
+            self.auto_pending = {}
+        else:
+            self.aw.sendmessage('AUTO armed: fan and drum follow the plan and the background roast until DROP. Tap AUTO to stop')
+        self.show_auto()
+
+    def disarm_auto(self) -> None:
+        self.auto_armed = False
+        self.auto_pending = {}
+        self.show_auto()
+
+    def show_auto(self, coming:str = '') -> None:
+        if self.auto_button.isChecked() != self.auto_armed:
+            self.auto_button.setChecked(self.auto_armed)
+        if self.auto_pending:
+            first = min(self.auto_pending.values(), key=lambda p: p['at'])
+            left = max(0, int(round(first['at'] - time.monotonic())))
+            text = f"AUTO: {describe_sets(first['sets'], {})} in {left} s\ntap to stop"
+        elif self.auto_armed:
+            text = 'AUTO ARMED · tap to stop' + (f'\nnext: {coming}' if coming else '\nnothing to set yet')
+        else:
+            text = 'AUTO off\ntap to let fan and drum follow'
+        if text != self.auto_text:
+            self.auto_text = text
+            self.auto_button.setText(text)
+
+    # Every refresh while a roast is recorded: where each action of the list stands, shown on the control it sets (the
+    # preset or element button to tap is outlined), in the list of what comes after the guide's next action, and, with
+    # AUTO armed, the fan and drum changes that are due: announced for AUTO_DELAY_S, then made. A cue whose moment
+    # passed without it being done is noted with the roast
+    def update_cues(self) -> None:
+        qmc = self.aw.qmc
+        t = self.roast_time()
+        if not (qmc.flagstart and qmc.timeindex[0] > -1 and qmc.timeindex[6] <= 0 and t is not None):
+            if self.auto_armed and (not qmc.flagon or qmc.timeindex[6] > 0): # DROP, or the roaster OFF: AUTO is over
+                self.disarm_auto()
+            for section in self.sections.values():
+                section.set_cue(None, '', False)
+            self.mark_elements({})
+            self.show_queue([])
+            self.show_auto()
+            return
+        todo = self.todo_list(self.plan_for(str(qmc.beans or '').strip(), self.weight_in_g()))
+        et, bt, ror = self.readings()
+        marks = {'dry': self.mark_time(1), 'fcs': self.mark_time(2)}
+        now = time.monotonic()
+        open_actions:list[tuple[int, dict[str, Any], bool, float|None]] = [] # index, action, whether its moment is now, seconds until it is
+        for i, action in enumerate(todo):
+            if i in self.actions_reached:
+                over = t - self.actions_reached[i] > ACTION_NOW_S
+                if over and i not in self.cue_noted: # its moment has passed: done, done by AUTO, or left
+                    self.cue_noted.add(i)
+                    if controls_of(action) and not self.is_settled(action):
+                        self.add_note(f"[cue] not done: {action['do']} ({action.get('from', 'plan')}, {action['at']})")
+                if not over and not self.is_settled(action):
+                    open_actions.append((i, action, True, 0.0))
+            else:
+                open_actions.append((i, action, False, due_in(action, t, bt, et, ror, marks)[1]))
+        def when(action:dict[str, Any], due:bool, eta:float|None) -> str:
+            return 'NOW' if due else (f'~{mmss(eta)}' if eta is not None and eta <= ACTION_ETA_SHOWN else str(action['at']))
+        # on the controls: the first open action that sets each
+        for name, section in self.sections.items():
+            found = next(((a, due, eta) for _, a, due, eta in open_actions if name in a.get('sets', {})), None)
+            if found is None:
+                section.set_cue(None, '', False)
+            else:
+                value = int(found[0]['sets'][name])
+                section.set_cue(value, f'NOW: {value}' if found[1] else f'next: {value} · {when(*found)}', found[1])
+        switch = next(((a, due) for _, a, due, _ in open_actions if a.get('elements')), None)
+        self.mark_elements(dict.fromkeys(switch[0]['elements'], 'now' if switch[1] else 'next') if switch is not None else {})
+        # what comes after the action the guide names
+        self.show_queue([f"{when(a, due, eta)} · {a['do']} ({a.get('from', 'plan')})" for _, a, due, eta in open_actions[1:]])
+        # AUTO
+        if self.auto_armed:
+            for i, action, due, _ in open_actions:
+                if due and action.get('sets') and i not in self.auto_done and i not in self.auto_pending:
+                    self.auto_pending[i] = {'at': now + AUTO_DELAY_S, 'started': now, 'sets': dict(action['sets']), 'action': action}
+            for i in list(self.auto_pending):
+                pending = self.auto_pending[i]
+                for name in list(pending['sets']): # tapped since it was announced, or at that value already: the operator's
+                    section = self.sections.get(name)
+                    if section is None or section.touched > pending['started'] or section.setpoint() == pending['sets'][name]:
+                        del pending['sets'][name]
+                if not pending['sets']:
+                    self.auto_done.add(i)
+                    del self.auto_pending[i]
+                elif now >= pending['at']:
+                    for name, value in pending['sets'].items():
+                        self.sections[name].set_now(int(value))
+                    done = f"{describe_sets(pending['sets'], {})} ({pending['action'].get('from', 'plan')}, {pending['action']['at']})"
+                    self.add_note(f'[auto] {done}')
+                    self.aw.sendmessage(f'AUTO: {done}')
+                    self.auto_done.add(i)
+                    del self.auto_pending[i]
+        coming = next((f"{describe_sets(a['sets'], {})} {when(a, due, eta)}" for i, a, due, eta in open_actions
+            if a.get('sets') and i not in self.auto_done), '')
+        self.show_auto(coming)
+
+    # the element buttons a cue says to switch are outlined: dashed while it is coming, solid when it is due
+    def mark_elements(self, cues:dict[str, str]) -> None:
+        for name, b in zip(ELEMENT_NAMES, self.element_buttons, strict=True):
+            cue = cues.get(name, '')
+            if (b.property('cue') or '') != cue:
+                b.setProperty('cue', cue)
+                style = b.style()
+                if style is not None:
+                    style.unpolish(b)
+                    style.polish(b)
+
+    def show_queue(self, lines:list[str]) -> None:
+        metrics, width = self.queue.fontMetrics(), max(self.queue.width() - 2 * int(self.mm), 40)
+        more = len(lines) - QUEUE_LINES
+        shown = [metrics.elidedText(line, Qt.TextElideMode.ElideRight, width) for line in lines[:QUEUE_LINES]]
+        text = '\n'.join((['THEN' + (f' (and {more} more)' if more > 0 else '')] if shown else []) + shown)
+        if text != self.queue_text:
+            self.queue_text = text
+            self.queue.setText(text)
+
+    # ---- the whole plan
+
+    def open_plan(self) -> None:
+        dlg = PlanDialog(self.aw, self, self.mm)
+        dlg.setObjectName('assist_plan_dialog')
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.open()
 
     # What came of the roast goes into its plan's lessons, next to what the plan had: after the weigh-out (with the
     # loss) and when the roaster goes OFF (a roast not weighed). Once per roast and outcome; a second one for the same
