@@ -496,7 +496,11 @@ class Driver:
             import re
             assist = the_assist()
             first = re.sub(r'<[^>]+>', '', assist.guide.text().split('<br>')[0])
-            beside = assist.time_left_label.text()
+            beside = assist.time_left_plain
+            caption = assist.time_left_caption
+            above = caption.geometry().bottom() <= (assist.time_left_label.height() - assist.time_left_label.fontMetrics().height()) // 2 + 6 # clear of the digits
+            self.check(caption.text() in {'to DROP', 'past DROP'} and caption.isVisible() and above,
+                f'the time left beside the timer says what it is counted to, over it {phase} ({caption.text()!r}, {caption.geometry().getRect()} in {assist.time_left_label.size().width()}x{assist.time_left_label.size().height()})')
             self.record('countdown', phase=phase, guide=first, timer=beside, drop_expected=assist.drop_expected)
             self.check(re.search(r'\d+:\d\d \([−+]\d+:\d\d\)', first) is not None,
                 f"the guide's time into the phase has the time left beside it {phase} ({first!r})")
@@ -528,6 +532,53 @@ class Driver:
             the_assist().refresh()
             self.check(qmc.timeindex[4] > 0 and not b.isEnabled() and b.text().startswith('✓ 2ND CRACK'),
                 f'a tap marks second crack, and a second tap does not take it back ({b.text()!r}, index {qmc.timeindex[4]})')
+
+        # Undo (held) takes the last mark back; a tap on it does not. Second crack is marked again afterwards
+        def undo_tap() -> None:
+            b = self.panel('assist_undo')
+            self.check(b.isVisible() and b.isEnabled() and b.text() == 'Undo\n2ND CRACK', f'Undo names the last mark made ({b.text()!r})')
+            self.tap(b, 'Undo tapped')
+            QApplication.processEvents()
+            self.check(qmc.timeindex[4] > 0, 'a tap on Undo takes nothing back: it has to be held')
+            center = b.rect().center()
+            self.record('hold_start', target='Undo')
+            self.send(b, QEvent.Type.MouseButtonPress, center, self.touch, Qt.MouseButton.LeftButton)
+        def undo_release() -> None:
+            b, second = self.panel('assist_undo'), self.panel('assist_second')
+            self.send(b, QEvent.Type.MouseButtonRelease, b.rect().center(), self.touch, Qt.MouseButton.NoButton)
+            QApplication.processEvents()
+            the_assist().refresh()
+            notes = str(qmc.roastingnotes or '')
+            self.check(qmc.timeindex[4] == 0 and second.isEnabled() and second.text() == '2ND CRACK' and '[undo] 2ND CRACK taken back' in notes
+                and b.text() == 'Undo\n1ST CRACK',
+                f'Undo, held, takes second crack back and says the mark before it ({b.text()!r}, index {qmc.timeindex[4]})')
+            self.tap(second, 'SCs') # by this name: it is the tap the mark's time is checked against
+            QApplication.processEvents()
+            the_assist().refresh()
+            self.check(qmc.timeindex[4] > 0, 'second crack is marked again after the undo')
+
+        # with beans in the drum: Stop has to be held, OFF asks before it ends the recording, Charge takes no tap
+        def guards_check() -> None:
+            from artisanlib import touch_controls
+            panel, assist = touch_controls._instance, the_assist() # noqa: SLF001
+            stop = self.panel('touch_fan_off')
+            section = assist.sections['fan']
+            touched, value = section.touched, section.setpoint()
+            self.check(stop.text() == 'Stop\n(hold)', f'Stop says that it has to be held during a roast ({stop.text()!r})')
+            self.tap(stop, 'Fan Stop tapped')
+            QApplication.processEvents()
+            self.check(section.touched == touched and section.setpoint() == value, 'a tap on Stop during a roast stops nothing')
+            charge, drop = self.panel('assist_charge'), self.panel('assist_drop')
+            self.check(not charge.isEnabled() and drop.isEnabled(), 'with beans in the drum Charge takes no tap, and Drop does')
+            blocked = panel.off_guard.blocked
+            self.tap(aw.buttonONOFF, 'OFF tapped once')
+            QApplication.processEvents()
+            self.check(bool(qmc.flagstart) and panel.off_guard.blocked == blocked + 1 and aw.buttonONOFF.text() == 'OFF?\nagain',
+                f'one tap on OFF with beans in the drum does not end the recording: it asks ({aw.buttonONOFF.text()!r})')
+            self.check(qmc.annotationsflag == 0, "Artisan's own notes at the marks are off: the flags say it")
+        def guards_after() -> None:
+            self.check(bool(qmc.flagstart) and aw.buttonONOFF.text() != 'OFF?\nagain',
+                f'OFF is itself again when it was not tapped a second time ({aw.buttonONOFF.text()!r})')
 
         # the graph says what its axes are, while a roast is recorded too
         def axis_check() -> None:
@@ -1093,6 +1144,9 @@ class Driver:
             ('guide maillard', once(lambda: guide_check('Maillard', 'Maillard', 'First crack ~'))),
             ('stage marks maillard', once(lambda: stage_check('in Maillard', ['DRY END'], ['DRYING', 'MAILLARD']))),
             ('countdown maillard', once(lambda: countdown_check('in Maillard'))),
+            ('guards', once(guards_check)),
+            ('guards wait', wait(5)),
+            ('guards after', once(guards_after)),
             ('panel places maillard', once(lambda: panel_places_check('in Maillard'))),
             ('shot maillard', once(lambda: self.shot('maillard'))),
             ('elements right off', once(lambda: elements_check('right off', [True, True, False], [1, 1, 1]))),
@@ -1109,6 +1163,9 @@ class Driver:
             ('guide development', once(lambda: guide_check('development', 'Development', 'Drop window'))),
             ('countdown development', once(lambda: countdown_check('in development'))),
             ('second crack', once(second_crack)),
+            ('undo tap', once(undo_tap)),
+            ('undo hold', wait(1)),
+            ('undo release', once(undo_release)),
             ('stage marks development', once(lambda: stage_check('in development', ['DRY END', 'FIRST CRACK', '2ND CRACK'],
                 ['DRYING', 'MAILLARD', 'DEVELOPMENT']))),
             ('panel places development', once(lambda: panel_places_check('in development'))),

@@ -94,6 +94,16 @@ View → **Touch Controls**. It's for the sliders actually used while roasting (
 
 **The graph says what its axes are**, while a roast is recorded too (Artisan names a unit alone, and nothing while recording). Written inside the graph's frame, so the curves keep their room: `TEMPERATURE (°C) · BT, ET` along the left edge, `RATE OF RISE (°C/min) · ΔBT` along the right, `TIME SINCE CHARGE (min)` at the bottom, and at the left of the fan and drum steps a scale of their own (`0`, `60`, `120 Hz · FAN, DRUM`).
 
+**Nothing is lost to a slip of the finger.** From a review of the screen as it is used at the roaster (2026-12-09):
+
+- **Undo**, beside 2ND CRACK, takes back the last mark made (`Undo · DROP`). It has to be held for 0.7 s; a tap only says so. After a DROP that was tapped, the fan and the drum go back to what they were. A CHARGE or DROP taken back is not marked automatically again in that recording: the large button marks it.
+- **Stop (fan, drum) has to be held while beans are in the drum** (between CHARGE and DROP), and says so: `Stop (hold)`. Before and after, it is a tap.
+- **OFF asks before it ends a roast.** With beans in the drum the first tap turns it into `OFF? again` for 4 seconds; a second tap ends the recording. For the first two readings after START it takes no tap at all: OFF appears where START was, and the second tap of a double tap landed on it.
+- **Charge takes a tap only without beans in the drum, Drop only with them.** The other one is greyed.
+- **The countdown beside the timer says what it counts to** (`to DROP`, `past DROP`).
+- **Artisan's own small notes at the marks** (`DE 1:28`, `153.0`, `TP 1:10`) are off for the roast under way: the flags say it once. The background roast keeps its notes.
+- **The message line under the graph is twice as large**: it is where the app answers a tap (`Hold Stop to stop the fan during a roast`).
+
 **CHARGE and DROP are not marked for a door opened.** Artisan marks them by itself at a break in BT, and with an empty hot drum BT also falls 10 to 30 °C when the door is opened or the fan is set to 120 (on 2026-12-09 that was saved as a roast of 52 seconds). Now a break is a candidate: CHARGE is marked once BT has fallen 45 °C below where it broke, DROP once it has fallen 25 °C, within 30 seconds, and not if BT turns back up. The mark is still placed at the break, so the roast's times are what they were; it appears 10 to 18 seconds after the beans went in or out instead of 6. The figures are from 43 saved roasts (`break_confirm.py`): every CHARGE above 130 °C had fallen 49 °C or more after 20 s. A charge into a drum under about 120 °C does not fall that far: tap CHARGE.
 
 **A recording without a roast in it does not count.** One that ends with no DROP and no roasted weight is saved in `not roasts` in the roast folder: it is not offered to follow, not in the medians, and not sent to the roast archive.

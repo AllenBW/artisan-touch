@@ -51,6 +51,7 @@ from PyQt6.QtGui import QColor, QResizeEvent, QMouseEvent, QPaintEvent, QPainter
 from PyQt6.QtWidgets import (QApplication, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QDialog, QComboBox, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QButtonGroup)
 
+from artisanlib.hold_button import HoldButton
 from artisanlib.bean_plans import (ACTION_ETA_SHOWN, BeanPlans, at_level, default_path as bean_plans_path,
     describe as describe_plan, due_in, next_action, note as plan_note_text, outcome as plan_outcome, save_lesson, scaled as scaled_plan, summary as plan_summary,
     time_to)
@@ -110,6 +111,8 @@ MARK_STEPS: Final[list[tuple[int, str, str, str, str]]] = [
 ]
 # after a mark the button shows it done, and takes no tap, for this long: a double tap (or a tap just as CHARGE or
 # DROP is detected automatically) never marks the next event as well
+UNDO_MARKS: Final[tuple[tuple[int, str, str], ...]] = ((0, 'CHARGE', 'markCharge'), (1, 'DRY END', 'markDryEnd'),
+    (2, '1ST CRACK', 'mark1Cstart'), (4, '2ND CRACK', 'mark2Cstart'), (6, 'DROP', 'markDrop'), (7, 'COOL END', 'markCoolEnd'))
 MARK_LOCK_S: Final[float] = 6.0
 TARE_DEFAULT: Final[float] = 1246.0 # the FZ94 cooling container, until a weigh-out stores another weight
 ATTENTION: Final[str] = '#d9822b'
@@ -547,6 +550,14 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.time_left_label = QLabel('')
         self.time_left_label.setObjectName('assist_time_left')
         self.time_left_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.time_left_plain = '' # the time, as shown
+        # what the time is counted to, in the corner over it (the row has no width to give: the legend shares it)
+        self.time_left_caption = QLabel('', self.time_left_label)
+        self.time_left_caption.setObjectName('assist_time_left_caption')
+        self.time_left_caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.time_left_caption.setStyleSheet(f'QLabel#assist_time_left_caption {{ font-size: {int(round(2.1 * mm))}px; font-weight: normal;'
+            ' color: rgba(200,200,200,1); }')
+        self.time_left_placed:tuple[str, int] = ('', 0) # the caption and the width it was placed for
         self.time_left_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.time_left_label.setToolTip('Time left to the DROP this roast is aimed at (the plan, else the background roast). '
             'Past it, how far past.')
@@ -586,11 +597,27 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.second_button.setEnabled(False)
         self.second_button.clicked.connect(self.mark_second)
         self.second_button.setStyleSheet(f"""
-            QPushButton#assist_second {{ min-height: {int(h * 0.8)}px; max-height: {int(h * 0.8)}px; font-size: {int(h * 0.3)}px; font-weight: bold;
+            QPushButton#assist_second {{ min-height: {int(h * 0.8)}px; max-height: {int(h * 0.8)}px; font-size: {int(h * 0.26)}px; font-weight: bold;
                 border-radius: 6px; color: white; background: #6e3b1f; }}
             """ + raised('QPushButton#assist_second') + """
             QPushButton#assist_second:disabled { color: rgba(220,220,220,0.6); background: rgba(128,128,128,0.18);
                 border: 1px solid rgba(128,128,128,0.3); }""")
+        # Undo, always in the same place beside 2ND CRACK: takes back the last mark made (a slip on DROP, a CHARGE
+        # marked for a door opened). It has to be held, and says which mark it takes back
+        self.undo_button = HoldButton('Undo')
+        self.undo_button.setObjectName('assist_undo')
+        self.undo_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.undo_button.setEnabled(False)
+        self.undo_button.needs_hold = lambda: True
+        self.undo_button.acted.connect(self.undo_mark)
+        self.undo_button.let_go.connect(lambda: self.aw.sendmessage('Hold Undo to take the mark back'))
+        self.undo_button.setStyleSheet(f"""
+            QPushButton#assist_undo {{ min-height: {int(h * 0.8)}px; max-height: {int(h * 0.8)}px; font-size: {int(h * 0.21)}px; font-weight: bold;
+                border-radius: 6px; }}
+            """ + raised('QPushButton#assist_undo') + """
+            QPushButton#assist_undo:disabled { color: rgba(220,220,220,0.45); background: rgba(128,128,128,0.12);
+                border: 1px solid rgba(128,128,128,0.25); }""")
+        self.drop_restore:dict[str, tuple[int, int]] = {} # what the fan and the drum were before a tap on DROP set them, and what it set
         self.step_button = QPushButton()
         self.step_button.setObjectName('assist_step')
         self.step_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -686,6 +713,8 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 font-size: {int(h * 0.25)}px; padding: 0px; }}
             QPushButton#assist_charge {{ background: {MARK_STEPS[0][4]}; color: white; font-weight: bold; font-size: {int(h * 0.22)}px; }}
             QPushButton#assist_drop {{ background: {MARK_STEPS[3][4]}; color: white; font-weight: bold; font-size: {int(h * 0.22)}px; }}
+            QPushButton#assist_charge:disabled, QPushButton#assist_drop:disabled {{ color: rgba(220,220,220,0.4); background: rgba(128,128,128,0.12);
+                border: 1px solid rgba(128,128,128,0.25); }}
             QLabel[objectName$="_caption"] {{ font-size: {int(t * 0.24)}px; color: rgba(160,160,160,1); }}
             QLabel[objectName$="_value"] {{ font-size: {int(t * 0.40)}px; font-weight: bold; }}
             QLabel[objectName$="_opens"] {{ font-size: {int(t * 0.30)}px; color: rgba(170,170,170,1); }}
@@ -788,10 +817,52 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             _log.exception(e)
         self.update_step_button()
 
+    # The last mark made in this recording, of all six (2ND CRACK too): (timeindex slot, name, Artisan's mark function)
+    def last_mark(self) -> tuple[int, str, str]|None:
+        qmc = self.aw.qmc
+        if not qmc.flagstart:
+            return None
+        made = [(qmc.timeindex[slot], slot, name, function) for slot, name, function in UNDO_MARKS if self.marked(slot)]
+        if not made:
+            return None
+        _, slot, name, function = max(made)
+        return slot, name, function
+
+    # Undo (held): the last mark is taken back, by Artisan's own means (its mark function, called for a mark that is
+    # made, takes it back). After a DROP that was tapped, the fan and the drum go back to what they were, unless they
+    # were set to something else since. A CHARGE or DROP taken back is not marked automatically again in this
+    # recording: the mark button marks it
+    def undo_mark(self) -> None:
+        qmc = self.aw.qmc
+        last = self.last_mark()
+        if last is None:
+            return
+        slot, name, function = last
+        try:
+            getattr(qmc, function)()
+            if self.marked(slot):
+                self.aw.sendmessage(f'{name} could not be taken back')
+                return
+            if slot == 6:
+                for control, (before, set_to) in self.drop_restore.items():
+                    section = self.sections.get(control)
+                    if section is not None and section.setpoint() == set_to and before != set_to:
+                        section.set_now(before)
+                self.drop_restore = {}
+            self.add_note(f'[undo] {name} taken back')
+            self.aw.sendmessage(f'Undone: {name}' + (' · mark it with the large button when it happens' if slot in {0, 6} else ''))
+            self.mark_done = ''
+            self.mark_lock_until = time.monotonic() + 1.5 # the finger is still near: no mark right away
+        except Exception as e: # pylint: disable=broad-except
+            _log.exception(e)
+        self.update_step_button()
+
     # A tap on DROP also sets the roaster for it: the fan to its drop speed, the drum to its. Only the tap does: a
     # DROP that Artisan detects from the falling bean temperature is a mark and nothing more, as the operator was at
     # the door then and not at the screen. The speeds of drives that run are set; a stopped drive stays stopped
     def drop_preset(self) -> None:
+        self.drop_restore = {name: (self.sections[name].setpoint(), speed) for name, speed in (('fan', self.drop_fan), ('drum', self.drop_drum))
+            if name in self.sections}
         for set_speed, speed in ((self.set_fan, self.drop_fan), (self.set_drum, self.drop_drum)):
             if set_speed is not None:
                 set_speed(speed)
@@ -840,7 +911,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         elif step is None:
             text, mark, enabled = f'{self.mark_done or "✓ COOL END"}\nall marks made', '', False
         elif locked:
-            text, mark, enabled = f'{self.mark_done}\nnext: {step[1]}', '', False
+            text, mark, enabled = (f'{self.mark_done}\nnext: {step[1]}' if self.mark_done else f'{step[1]}\nin a moment'), '', False
         else:
             does = f'fan {self.drop_fan} · drum {self.drop_drum}' if step[1] == 'DROP' else step[2] # what the tap sets
             text, mark, enabled = f'{step[1]}\n{does}', step[1], True
@@ -849,6 +920,18 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         if self.second_button.text() != second:
             self.second_button.setText(second)
         second_on = bool(qmc.flagstart) and self.marked(2) and not self.marked(4) and not self.marked(6)
+        last = self.last_mark()
+        undo = f'Undo\n{last[1]}' if last is not None else 'Undo'
+        if self.undo_button.text() != undo:
+            self.undo_button.setText(undo)
+        if self.undo_button.isEnabled() != (last is not None):
+            self.undo_button.setEnabled(last is not None)
+        # Charge sets the roaster for beans going in, Drop for beans coming out: each takes a tap only when that can
+        # be meant. With beans in the drum a slip on Charge (beside Tasting log) set the fan to 120 and the drum to 50
+        in_drum = bool(qmc.flagstart) and self.marked(0) and not self.marked(6)
+        for b, on in ((getattr(self, 'charge_button', None), not in_drum), (getattr(self, 'drop_button', None), in_drum)):
+            if b is not None and b.isEnabled() != on: # not there yet while the panel is being built
+                b.setEnabled(on)
         if self.second_button.isEnabled() != second_on:
             self.second_button.setEnabled(second_on)
         if self.step_button.text() != text:
@@ -1093,9 +1176,17 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         t = self.roast_time()
         left = self.drop_expected - t if self.drop_expected is not None and t is not None else None
         text = time_left(left)
-        if self.time_left_label.text() != text:
-            self.time_left_label.setText(text)
         over = left is not None and left < 0
+        if self.time_left_plain != text:
+            self.time_left_plain = text
+            self.time_left_label.setText(text)
+        # what the time is counted to: a bare '(−9:03)' beside the timer was one more number to work out
+        caption = ('past DROP' if over else 'to DROP') if text else ''
+        if self.time_left_placed != (caption, self.time_left_label.width()):
+            self.time_left_placed = (caption, self.time_left_label.width())
+            self.time_left_caption.setText(caption)
+            self.time_left_caption.adjustSize()
+            self.time_left_caption.move(max(0, self.time_left_label.width() - self.time_left_caption.width() - 4), 0)
         if over != self.time_left_over:
             self.time_left_over = over
             self.time_left_label.setStyleSheet(f'QLabel#assist_time_left {{ color: {ATTENTION if over else "rgba(200,200,200,1)"}; }}')

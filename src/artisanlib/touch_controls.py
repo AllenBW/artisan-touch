@@ -40,6 +40,7 @@ from PyQt6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton,
 
 from artisanlib.axis_labels import AxisLabels
 from artisanlib.element_lanes import BACKGROUND_COLOR
+from artisanlib.hold_button import HoldButton
 from artisanlib.roast_assist import ATTENTION, BUTTON_MM, GUIDE_ACCENT, RoastAssist, raised
 
 if TYPE_CHECKING:
@@ -79,7 +80,7 @@ LINE_COLORS: Final[dict[str, tuple[str, str]]] = {
 # bump to apply new layout defaults (apply_layout_defaults) on existing profiles, each once. 1: sliders hidden, as the
 # panel's presets and -/+ set fan and drum, and the readings in the row under the top row. 2: the background roast's
 # fan/drum event lines off (its curves and marks stay)
-LAYOUT_VERSION: Final[int] = 3
+LAYOUT_VERSION: Final[int] = 4
 MODBUS_WRITE: Final = re.compile(r'write\w*\(\s*\[\s*(\d+)\s*,\s*(\d+)') # slave and register of a MODBUS write command
 
 _instance: 'TouchControls|None' = None
@@ -114,6 +115,61 @@ def taskbar_edge() -> str|None:
         except Exception as e: # pylint: disable=broad-except
             _log.debug(e)
     return None
+
+
+OFF_CONFIRM_S: Final[float] = 4.0 # how long the second tap on OFF has
+OFF_START_SAMPLES: Final[int] = 2 # OFF takes no tap until this many readings are recorded after START
+
+
+class OffGuard(QObject):
+    """Keeps a recording from being ended by a slip. OFF takes the place of START when a recording starts, so the second
+    tap of a double tap on START landed on OFF: for the first readings after START, OFF takes no tap. And between
+    CHARGE and DROP (beans in the drum) the first tap on OFF only asks: the recording ends with a second tap within
+    OFF_CONFIRM_S. A recording that was ended cannot be taken up again."""
+
+    def __init__(self, aw:'ApplicationWindow') -> None:
+        super().__init__(aw)
+        self.aw = aw
+        self.confirm_until = 0.0
+        self.said = ''
+        self.blocked = 0 # taps not let through (for the tests)
+        aw.buttonONOFF.installEventFilter(self)
+
+    def restore(self) -> None:
+        button = self.aw.buttonONOFF
+        if self.said and button.text() == 'OFF?\nagain':
+            button.setText(self.said)
+        self.said = ''
+
+    @override
+    def eventFilter(self, a0:'QObject|None', a1:'QEvent|None') -> bool: # pylint: disable=invalid-name,unused-argument
+        if a1 is None or a1.type() not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+            return False
+        try:
+            qmc = self.aw.qmc
+            if not qmc.flagstart:
+                return False
+            released = a1.type() == QEvent.Type.MouseButtonRelease
+            if len(qmc.timex) < OFF_START_SAMPLES: # the second tap of a double tap on START
+                self.blocked += int(released)
+                return True
+            now = time.monotonic()
+            if qmc.timeindex[0] > -1 and qmc.timeindex[6] <= 0 and now > self.confirm_until:
+                if released:
+                    self.blocked += 1
+                    self.confirm_until = now + OFF_CONFIRM_S
+                    button = self.aw.buttonONOFF
+                    self.said = button.text()
+                    button.setText('OFF?\nagain')
+                    QTimer.singleShot(int(OFF_CONFIRM_S * 1000), self.restore)
+                    self.aw.sendmessage('Beans are in the drum (no DROP yet): tap OFF again to end the recording')
+                return True
+            if released:
+                self.confirm_until = 0.0
+                self.restore()
+        except Exception as e: # pylint: disable=broad-except
+            _log.exception(e)
+        return False
 
 
 class SliderSection(QFrame):
@@ -199,13 +255,23 @@ class SliderSection(QFrame):
         title_row.addWidget(self.title, 1)
         self.run_buttons:dict[str, QPushButton] = {}
         for state in self.labels:
-            b = QPushButton('Run' if state == 'on' else 'Stop')
-            b.setObjectName(f'touch_{key}_{state}')
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            b.setMinimumWidth(int(round(16 * mm)))
-            b.clicked.connect(lambda _=False, s=state: self.run(s))
-            title_row.addWidget(b)
-            self.run_buttons[state] = b
+            run_button:QPushButton
+            if state == 'off':
+                # a fan or a drum stopped with beans in the drum and the elements on is how a roast is lost: while a
+                # roast is on, Stop needs the finger to stay on it (+5 is 3 mm under it). Otherwise it is a tap
+                stop = HoldButton('Stop')
+                stop.needs_hold = self.roasting
+                stop.acted.connect(lambda s=state: self.run(s))
+                stop.let_go.connect(lambda: self.aw.sendmessage(f'Hold Stop to stop the {self.name.lower()} during a roast'))
+                run_button = stop
+            else:
+                run_button = QPushButton('Run')
+                run_button.clicked.connect(lambda _=False, s=state: self.run(s))
+            run_button.setObjectName(f'touch_{key}_{state}')
+            run_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            run_button.setMinimumWidth(int(round(16 * mm)))
+            title_row.addWidget(run_button)
+            self.run_buttons[state] = run_button
 
         layout = QVBoxLayout(self)
         layout.setSpacing(int(round(1.0 * mm)))
@@ -240,6 +306,7 @@ class SliderSection(QFrame):
             QLabel#touch_{key}_actual[cue="now"] {{ color: {ATTENTION}; font-weight: bold; }}
             QPushButton#touch_{key}_on {{ background: rgba(40,160,70,0.85); color: white; }}
             QPushButton#touch_{key}_off {{ background: rgba(110,110,110,0.6); color: white; }}
+            QPushButton#touch_{key}_off[hold="true"] {{ font-size: {int(button_h * 0.27)}px; }}
             """)
 
     def event_color(self) -> str:
@@ -345,6 +412,11 @@ class SliderSection(QFrame):
                 return b
         return None
 
+    # beans are in the drum: between CHARGE and DROP of a roast that is being recorded
+    def roasting(self) -> bool:
+        qmc = self.aw.qmc
+        return bool(qmc.flagstart) and qmc.timeindex[0] > -1 and qmc.timeindex[6] <= 0
+
     def run(self, state:str) -> None:
         self.touched = time.monotonic()
         b = self.extra_button(self.labels[state])
@@ -376,6 +448,12 @@ class SliderSection(QFrame):
             self.last_sent = None
         shown = self.pending if self.pending is not None else self.setpoint()
         self.value.setText(f'{shown}' + (' …' if self.pending is not None else ''))
+        stop = self.run_buttons.get('off')
+        if stop is not None: # says that it has to be held, while it has to
+            label = 'Stop\n(hold)' if self.roasting() else 'Stop'
+            if stop.text() != label:
+                stop.setText(label)
+            self.set_property(stop, 'hold', 'true' if self.roasting() else 'false')
         if self.problem:
             text = self.problem
         elif self.sending:
@@ -469,7 +547,10 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
             column.setSpacing(int(round(2 * mm)))
         left.addWidget(self.assist.guide, 1) # the guide takes the height the column has left: no empty room under it
         left.addWidget(self.assist.queue)
-        left.addWidget(self.assist.second_button)
+        second_row = QHBoxLayout()
+        second_row.addWidget(self.assist.second_button, 2)
+        second_row.addWidget(self.assist.undo_button, 1)
+        left.addLayout(second_row)
         left.addWidget(self.assist.step_button)
         left.addWidget(self.assist.elements_bar)
         left.addWidget(self.assist.box)
@@ -513,6 +594,10 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         # beside the timer, which counts up: the time left to the DROP the roast is aimed at
         aw.level1layout.insertWidget(max(0, aw.level1layout.indexOf(aw.lcd1widget)), self.assist.time_left_label)
         aw.qmc.redraw_hooks.append(self.style_background_events)
+        self.off_guard = OffGuard(aw)
+        # the line of messages under the graph ('AUTO: drum 30', 'Hold Stop to ...', 'Roast saved: ...') is where the
+        # app answers a tap: at 1.6 mm it was not read
+        aw.messagelabel.setStyleSheet(f'QLabel {{ font-size: {int(round(3.2 * self.mm))}px; }}')
         # what the graph's axes are, written on it; the scale of the fan and drum steps up to the highest speed there
         # is a button for
         self.axis_labels = AxisLabels(aw.qmc, lambda: max((int(v) for s in self.sections for v in s.preset_buttons), default=0))
@@ -681,6 +766,11 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
             # back on, drawn so that they are told apart (style_background_events): to repeat a roast, when the fan,
             # the drum and the elements were changed in it has to be seen, not only cued
             aw.qmc.backgroundeventsflag = True
+        if applied < 4:
+            # Artisan's own small notes at the marks of the roast under way ('DE 1:28', '153.0', 'TP 1:10') say what
+            # the flags say now, twice over the curves; the background roast keeps its notes (Config > Curves > UI
+            # brings them back)
+            aw.qmc.annotationsflag = 0
 
     # Artisan 5 shows its dashboard in place of the graph by itself: at start without a last profile, after every
     # RESET, at ON with KeepON. At the roaster that hid the graph and the background roast chosen in the roast setup
