@@ -3,7 +3,8 @@
 from typing import Any
 
 from artisanlib.bean_plans import clean, next_action
-from artisanlib.roast_cues import background_cues, controls_of, describe, elements_of, merged, sets_of, settled, time_on, with_targets
+from artisanlib.roast_cues import (background_cues, controls_of, describe, elements_of, merged, sets_of, settled, tags, time_on, urgency,
+    when_tag, with_targets)
 
 # a roast of 12 minutes sampled every 2 s: CHARGE at 10 s, DRY END 5:44, first crack 10:12, DROP 11:42
 TIMEX = [float(t) for t in range(0, 760, 2)]
@@ -134,3 +135,28 @@ def test_settled_and_the_moment_passing() -> None:
     assert at(446, 149) == ('next', 'Fan 30, drum 25') # done: its moment is over before the 45 s are
     state.update(fan=30, drum=25)
     assert at(488, 156) is None # it was so already when its moment came: never said
+
+
+def test_moves_by_name() -> None:
+    # every move has one name, and they come in one order: elements, fan, drum
+    assert tags({'do': 'Right element off'}) == ['RIGHT OFF']
+    assert tags({'do': 'Fan 120, center element off'}) == ['CENTER OFF', 'FAN 120']
+    assert tags({'do': 'drum 40, fan to 60'}) == ['FAN 60', 'DRUM 40']
+    assert tags({'do': 'All elements off'}) == ['ALL OFF']
+    assert tags({'do': 'Left element on, right off'}) == ['RIGHT OFF', 'LEFT ON']
+    assert tags({'do': 'Drop now'}) == ['DROP']
+    assert tags({'do': 'Open the  trier and smell the beans, then decide'}) == ['Open the trier and sme']
+    # an action of the list carries what it sets: that is what is named
+    assert tags(with_targets({'at': 'BT 175', 'do': 'Right element off, drum 45'}, 'plan')) == ['RIGHT OFF', 'DRUM 45']
+
+
+def test_when_in_short() -> None:
+    assert when_tag('first crack + 2:30') == 'FC+2:30'
+    assert when_tag('first crack') == 'FC'
+    assert when_tag('DRY END + 1:00') == 'DRY+1:00'
+    assert when_tag('BT 175') == 'BT 175'
+    assert when_tag('8:30') == '8:30'
+
+
+def test_asked_for_harder_the_longer_it_waits() -> None:
+    assert [urgency(age) for age in (0, 19.9, 20, 44, 45, 600)] == [0, 0, 1, 1, 2, 2]

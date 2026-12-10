@@ -84,6 +84,9 @@ ACTIONS_MAX: Final[int] = 12 # actions of a plan
 ACTION_NOW_S: Final[float] = 45.0 # how long the guide says NOW once an action's moment has come
 ACTION_RISE_S: Final[float] = 120.0 # a BT or ET action counts from this long after CHARGE
 ACTION_ETA_SHOWN: Final[float] = 300.0 # a countdown longer than this is not shown
+RISE_WINDOW_S: Final[float] = 90.0 # the rate a reading rises at is taken from its last this many seconds
+RISE_MIN_SPAN_S: Final[float] = 30.0 # fewer seconds of readings than this give no rate
+RISE_MIN: Final[float] = 0.5 # degrees per minute: slower than this is not rising
 MARKS: Final[dict[str, tuple[str, str]]] = { # how a mark may be written in an action: (the mark, how it is shown)
     'charge': ('charge', 'CHARGE'), 'dry end': ('dry', 'DRY END'), 'dry': ('dry', 'DRY END'),
     'first crack': ('fcs', 'first crack'), 'fc': ('fcs', 'first crack'), 'fcs': ('fcs', 'first crack')}
@@ -203,6 +206,29 @@ def clean(raw:dict[str, Any]) -> dict[str, Any]|None:
         if learned:
             plan['lessons'] = learned
     return plan
+
+
+def time_to(times:Sequence[float], values:Sequence[float|None], target:float, window_s:float = RISE_WINDOW_S) -> tuple[float|None, float|None]:
+    """The rate a reading rises at (degrees per minute: the slope of the least-squares line through its readings of the
+    last window_s) and the seconds until it is at target at that rate. The rate is None when there are too few readings
+    to tell; the seconds are None when the reading is at the target already or is not rising towards it. A line through
+    a minute and a half of readings rides over the steps of a heater that cycles, where the last two readings do not."""
+    points = [(float(t), float(v)) for t, v in zip(times[-400:], values[-400:], strict=False)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v != -1]
+    if not points:
+        return None, None
+    points = [(t, v) for t, v in points if t >= points[-1][0] - window_s]
+    if len(points) < 5 or points[-1][0] - points[0][0] < RISE_MIN_SPAN_S:
+        return None, None
+    mean_t, mean_v = sum(t for t, _ in points) / len(points), sum(v for _, v in points) / len(points)
+    spread = sum((t - mean_t) ** 2 for t, _ in points)
+    if spread <= 0:
+        return None, None
+    rate = 60 * sum((t - mean_t) * (v - mean_v) for t, v in points) / spread
+    last = points[-1][1]
+    if last >= target or rate < RISE_MIN:
+        return rate, None
+    return rate, 60 * (target - last) / rate
 
 
 def due_in(action:dict[str, Any], t:float, bt:float|None, et:float|None, ror:float|None, marks:dict[str, float|None]) -> tuple[bool, float|None]:

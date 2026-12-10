@@ -44,6 +44,8 @@ CHARGE_SETTINGS_S: Final[float] = 15.0 # moves in the first seconds after CHARGE
 TOGETHER_S: Final[float] = 10.0 # moves within this time of each other are one cue
 CONTROLS: Final[tuple[str, ...]] = ('fan', 'drum') # what the app can set
 ELEMENT_NAMES: Final[tuple[str, ...]] = ('left', 'center', 'right')
+URGENT_AFTER: Final[tuple[float, float]] = (20.0, 45.0) # seconds due after which an alert is asked for harder, and hardest
+TAG_MAX: Final[int] = 22 # characters of an action's own words, where it has no name
 _SET: Final = re.compile(r'\b(fan|drum)\s+(?:to\s+)?(\d{1,3})\b')
 _ELEMENT: Final = re.compile(r'\b(left|center|right)\b(?:\s+element)?\s+(on|off)\b')
 _ALL_ELEMENTS: Final = re.compile(r'\b(?:all|every)\s+(?:three\s+)?elements?\s+(on|off)\b')
@@ -62,6 +64,43 @@ def elements_of(text:str) -> dict[str, bool]:
     if whole is not None:
         switched.update(dict.fromkeys(ELEMENT_NAMES, whole.group(1) == 'on'))
     return switched
+
+
+def tags(action:dict[str, Any]) -> list[str]:
+    """The moves of an action, each by the one name it has wherever it is shown, in one order: the elements ('RIGHT OFF',
+    'CENTER ON', 'ALL OFF' for all three), then 'FAN 120', then 'DRUM 40'; 'DROP' for an action that says to drop and
+    sets nothing. An action that is none of these keeps its own words, cut short."""
+    do = ' '.join(str(action.get('do', '')).split())
+    sets = action['sets'] if 'sets' in action else sets_of(do)
+    switched = action['elements'] if 'elements' in action else elements_of(do)
+    names:list[str] = []
+    for state in (False, True):
+        which = [name for name in ELEMENT_NAMES if switched.get(name) is state]
+        word = 'ON' if state else 'OFF'
+        if len(which) == len(ELEMENT_NAMES):
+            names.append(f'ALL {word}')
+        else:
+            names.extend(f'{name.upper()} {word}' for name in which)
+    names.extend(f'{control.upper()} {int(sets[control])}' for control in CONTROLS if control in sets)
+    if not names:
+        names.append('DROP' if re.search(r'\bdrop\b', do.lower()) else do[:TAG_MAX])
+    return names
+
+
+def when_tag(at:Any) -> str:
+    """When an action is due, short and always written the same: 'first crack + 2:30' -> 'FC+2:30', 'DRY END' -> 'DRY',
+    'BT 175' and '8:30' as they are."""
+    text = ' '.join(str(at).split())
+    for long, short in (('first crack', 'FC'), ('dry end', 'DRY')):
+        text = re.sub(long, short, text, flags=re.IGNORECASE)
+    return re.sub(r'\s*\+\s*', '+', text)
+
+
+def urgency(age:float) -> int:
+    """How hard something the operator has to do is asked for, from how long it has been due (seconds): 0 as it comes
+    due, 1 when it has waited URGENT_AFTER[0], 2 (the most) from URGENT_AFTER[1] on. It is asked for until it is done
+    or dismissed, and the longer it waits the harder."""
+    return sum(1 for after in URGENT_AFTER if age >= after)
 
 
 def with_targets(action:dict[str, Any], origin:str) -> dict[str, Any]:

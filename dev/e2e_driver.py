@@ -227,10 +227,30 @@ class Driver:
                 return True
             return False
         def drop() -> None:
+            if not self.faults: # the operator's tap: the mark, and the fan and the drum set for the drop
+                assist, b = the_assist(), self.panel('assist_step')
+                shown = b.text().replace('\n', ' ')
+                self.check(b.isEnabled() and shown.startswith('DROP') and f'fan {assist.drop_fan}' in shown and f'drum {assist.drop_drum}' in shown,
+                    f'the mark button says what a tap on DROP sets ({shown!r})')
+                before = {name: assist.sections[name].setpoint() for name in ('fan', 'drum')}
+                start = time.time()
+                self.tap(b, 'DROP')
+                QApplication.processEvents()
+                self.check(qmc.timeindex[6] > 0, 'a tap on DROP marks it')
+                for name, slider, value, slave in (('fan', 'fan slider', assist.drop_fan, 23), ('drum', 'drum slider', assist.drop_drum, 22)):
+                    self.record('set', target=slider, value=value)
+                    if before[name] != value:
+                        self.record('expect_write', slave=slave, register=8193, value=value * 10, after=round(start, 3), within=3.0, exactly=None)
             self.sim_command(2, 'drop')
+        def drop_settings_check() -> None:
+            if self.faults:
+                return
+            assist = the_assist()
+            now = {name: assist.sections[name].setpoint() for name in ('fan', 'drum')}
+            self.check(now == {'fan': assist.drop_fan, 'drum': assist.drop_drum}, f'a tap on DROP set the fan and the drum for the drop ({now})')
         def ensure_drop() -> bool:
             if qmc.timeindex[6] > 0:
-                self.record('mark_seen', mark='DROP', auto=True)
+                self.record('mark_seen', mark='DROP', auto=bool(self.faults)) # tapped in the normal run, detected in the faults run
                 return True
             if time.time() - self.step_started > 20:
                 self.record('mark_missing', mark='DROP', auto=True)
@@ -437,7 +457,16 @@ class Driver:
                 f'legend names the lines, those of the background roast too ({listed}; {width} px wide)')
             cut = legend.cut_short() if legend is not None else []
             self.check(not cut, 'every name in the legend is shown in full' + (f' (cut short: {", ".join(cut)})' if cut else ''))
-            colors = [color.lower() for kind, color, _, _ in (legend.items if legend is not None else []) if kind != 'dashed']
+            # the background roast's fan and drum steps: drawn, dashed, and named
+            fan_events = [e for e in qmc.backgroundEtypes if e == 0]
+            line = qmc.l_backgroundeventtype1dots
+            self.record('background_events', flag=qmc.backgroundeventsflag, fan_events=len(fan_events),
+                style=str(line.get_linestyle()) if line is not None else None, strips=len(the_assist().lanes.background_bars))
+            if fan_events:
+                self.check(qmc.backgroundeventsflag and line is not None and line.get_linestyle() not in {'-', 'solid'}
+                    and any(n.startswith('#') and n.endswith(' Fan') for n in names),
+                    f"the background roast's fan steps are drawn dashed and named in the legend ({len(fan_events)} changes)")
+            colors = [color.lower() for kind, color, _, _ in (legend.items if legend is not None else []) if kind not in {'dashed', 'dashstep'}]
             self.check(len(colors) == len(set(colors)), 'every line has a colour of its own (' + ', '.join(colors) + ')')
             preset = {color for pair in touch_controls.LINE_COLORS.values() for color in pair}
             self.check(str(qmc.palette['bt']) in preset and str(qmc.palette['et']) in preset and str(qmc.EvalueColor[0]) in preset
@@ -460,6 +489,94 @@ class Driver:
             self.record('buttons_right', panel_left=left_edge, window=aw.width(), outside=outside)
             self.check(not outside and left_edge > aw.width() * 0.55, f'every roast button is in the panel on the right (panel from x={left_edge} of {aw.width()})'
                 + (f'; outside: {outside}' if outside else ''))
+
+        # beside each time that counts up, the time left to its target in brackets: in the guide's first line (the
+        # time into the phase) and beside the timer (the time left to the DROP the roast is aimed at)
+        def countdown_check(phase: str) -> None:
+            import re
+            assist = the_assist()
+            first = re.sub(r'<[^>]+>', '', assist.guide.text().split('<br>')[0])
+            beside = assist.time_left_label.text()
+            self.record('countdown', phase=phase, guide=first, timer=beside, drop_expected=assist.drop_expected)
+            self.check(re.search(r'\d+:\d\d \([−+]\d+:\d\d\)', first) is not None,
+                f"the guide's time into the phase has the time left beside it {phase} ({first!r})")
+            self.check(re.fullmatch(r'\([−+]\d+:\d\d\)', beside) is not None and assist.time_left_label.isVisible()
+                and assist.time_left_label.parentWidget() is aw.level1frame,
+                f'the timer has the time left to the DROP aimed at beside it {phase} ({beside!r})')
+
+        # the marks are flagged on the graph (a line over its height, a tab with name, time and BT), and while recording
+        # a strip names the stages
+        def stage_check(phase: str, flags: list[str], bars: list[str]) -> None:
+            stages = the_assist().stages
+            QApplication.processEvents()
+            shown = [flag.get_text().split('\n')[0] for flag in stages.flags]
+            strip = [name for name, _ in stages.bars]
+            self.record('stage_marks', phase=phase, flags=[flag.get_text() for flag in stages.flags], strip=strip)
+            self.check(shown == flags and all(':' in flag.get_text() for flag in stages.flags),
+                f'the marks made are flagged on the graph {phase}, each with its time ({[flag.get_text() for flag in stages.flags]})')
+            self.check(strip == bars, f'a strip on the graph names the stages {phase} ({strip})')
+
+        # second crack has a button of its own, from first crack to DROP
+        def second_crack() -> None:
+            b = self.panel('assist_second')
+            self.check(b.isVisible() and b.isEnabled() and b.text() == '2ND CRACK', f'the 2ND CRACK button takes a tap after first crack ({b.text()!r})')
+            self.tap(b, 'SCs')
+            QApplication.processEvents()
+            time.sleep(0.3)
+            self.tap(b, 'SCs again')
+            QApplication.processEvents()
+            the_assist().refresh()
+            self.check(qmc.timeindex[4] > 0 and not b.isEnabled() and b.text().startswith('✓ 2ND CRACK'),
+                f'a tap marks second crack, and a second tap does not take it back ({b.text()!r}, index {qmc.timeindex[4]})')
+
+        # the graph says what its axes are, while a roast is recorded too
+        def axis_check() -> None:
+            from artisanlib import touch_controls
+            panel = touch_controls._instance # noqa: SLF001
+            texts = [label.get_text() for label in panel.axis_labels.labels] if panel is not None else []
+            self.record('axis_labels', texts=texts)
+            missing = [name for name in ('TEMPERATURE (', 'RATE OF RISE (', 'TIME SINCE CHARGE', 'Hz · FAN, DRUM') if not any(name in t for t in texts)]
+            self.check(not missing and all(label.axes is qmc.ax for label in panel.axis_labels.labels),
+                f'the graph names its axes and the scale of the fan and drum steps while recording ({texts})' + (f' (missing {missing})' if missing else ''))
+
+        # preheat: how long until the charge temperature at the rate ET rises, or that it is there, or that it is not rising
+        def preheat_check() -> None:
+            import re
+            assist = the_assist()
+            text = re.sub(r'<[^>]+>', '', assist.guide.text().replace('<br>', ' '))
+            self.record('preheat', guide=text, sounds=list(assist.sounds_played))
+            states = {'time left': re.search(r'Preheat\s+\(−\d+:\d\d\)', text) is not None and 'rising' in text,
+                'ready': 'Ready to charge' in text, 'not rising': 'not rising' in text, 'too early to tell': 'to go)' in text and 'not rising' not in text}
+            said = [name for name, yes in states.items() if yes]
+            self.check(len(said) == 1, f'preheat says how long until the charge temperature, or why not ({said}: {text.strip()[:90]!r})')
+            if 'ready' in said:
+                self.check('ready' in assist.sounds_played, "'ready to charge' is heard (sound 'ready')")
+
+        # what the operator has to do by hand is heard; AUTO's own changes have another sound
+        def sounds_check() -> None:
+            assist = the_assist()
+            self.record('sounds', played=list(assist.sounds_played), on=assist.sounds_on)
+            self.check('auto' in assist.sounds_played, "AUTO's announcement is heard (sound 'auto')")
+            self.check(any(kind.startswith('manual') for kind in assist.sounds_played) and assist.sounds_on,
+                f"a change left to the operator (Drum 45, after AUTO was stopped) is heard (sounds: {assist.sounds_played[-6:]})")
+
+        # what is asked of the operator is asked until it is done or dismissed, harder the longer it waits; a tap on
+        # the list dismisses it (Drum 45 here, left undone since AUTO was stopped)
+        def alert_check() -> None:
+            assist = the_assist()
+            assist.update_cues()
+            asked = [a['do'] for _, a in assist.alerting]
+            hint = 'tap this list to dismiss' in assist.queue.text()
+            self.record('alert', asked=asked, level=assist.alert_level, sounds=list(assist.sounds_played[-8:]))
+            self.check(bool(asked) and assist.alert_level >= 0 and hint,
+                f'what is not done is still asked for, and the list says how to dismiss it ({asked}, level {assist.alert_level})')
+            self.tap(assist.queue, 'dismiss alert', touch=False)
+            QApplication.processEvents()
+            assist.update_cues()
+            notes = str(qmc.roastingnotes or '')
+            self.check(not assist.alerting and assist.alert_level == -1 and '[cue] dismissed, not done' in notes
+                and 'tap this list to dismiss' not in assist.queue.text(),
+                f'a tap on the list dismisses it, and the notes say it was not done ({[a["do"] for _, a in assist.alerting]}, level {assist.alert_level})')
 
         # View > Touch Controls on the Left mirrors the panel for the left hand, and back
         def hand_check() -> None:
@@ -507,7 +624,14 @@ class Driver:
             said, queue = drum.actual.text(), assist.queue.text()
             self.record('cue', drum=said, queue=queue)
             self.check(said.startswith('next: 40'), f"the drum's section says what the plan sets next ('{said}')")
-            self.check(queue.startswith('THEN') and 'Drum 45 (plan)' in queue and 'Fan to 60 (plan)' in queue, f'what comes after is listed under the guide ({queue!r})')
+            import re
+            rows = [' '.join(re.sub(r'<[^>]+>', ' ', row).split()) for row in queue.split('</tr>') if '<td' in row]
+            self.record('actions', rows=rows)
+            self.check(len(rows) >= 3 and rows[0].startswith(('● DRUM 40', 'A DRUM 40')) and any('DRUM 45' in r for r in rows)
+                and any('FAN 60' in r for r in rows),
+                f'what is to do is a list of bullets under the guide, a move a row by its one name ({rows})')
+            second = self.panel('assist_second')
+            self.check(second.isVisible() and not second.isEnabled(), 'the 2ND CRACK button is there, and takes no tap before first crack')
 
         # before START, AUTO does not arm: it is armed for the roast being recorded
         def auto_not_before_start() -> None:
@@ -615,6 +739,19 @@ class Driver:
             plan = dlg.findChild(QLabel, 'setup_plan')
             if bean is not None and plan is not None:
                 self.check(bean.itemText(0) == PLAN_BEAN, f'roast setup lists the bean with a plan first ({bean.itemText(0)})')
+                # the beans last roasted are buttons under the field: one tap chooses one, typing narrows them
+                first = dlg.findChild(QPushButton, 'setup_recent_0')
+                self.check(first is not None and first.isVisible() and first.toolTip() == PLAN_BEAN,
+                    f'the bean to roast next is a button under the bean field ({first.toolTip() if first is not None else None!r})')
+                bean.setCurrentText('zzz no such bean')
+                QApplication.processEvents()
+                self.check(first is not None and first.toolTip() == PLAN_BEAN and not first.isChecked(),
+                    'a bean typed that is none of the list leaves the buttons as they were')
+                if first is not None:
+                    self.tap(first, 'recent bean')
+                    QApplication.processEvents()
+                self.check(bean.currentText() == PLAN_BEAN and first is not None and first.isChecked(),
+                    f'a tap on a bean button puts the bean into the field ({bean.currentText()!r})')
                 bean.setCurrentText(PLAN_BEAN)
                 QApplication.processEvents()
                 city = dlg.findChild(QPushButton, 'setup_target_1')
@@ -630,7 +767,7 @@ class Driver:
             if bean is not None:
                 bean.setCurrentText('India Natural')
                 QApplication.processEvents()
-                self.check(plan is not None and plan.isVisible() and 'Actions: BT 300: Fan to 60' in plan.text() and 'first crack 8:45' not in plan.text(),
+                self.check(plan is not None and plan.isVisible() and '●  FAN 60   ·   BT 300' in plan.text() and 'first crack 8:45' not in plan.text(),
                     "roast setup shows the plan of the bean chosen next, not the one before")
                 self.record('set_bean', value='India Natural')
             preset = dlg.findChild(QPushButton, 'setup_weight_1200') # presets: the most roasted batch sizes
@@ -708,7 +845,7 @@ class Driver:
             self.tap(dlg.findChild(QPushButton, 'weigh_apply'), 'weigh Apply')
             QApplication.processEvents()
             self.check(float(aw.qmc.weight[1]) == 1024.0, f'weight out = reading - container ({aw.qmc.weight[1]})')
-            tiles_check('after weigh-out', 'OUT · 14.7 % 1024 g', 'IN 1200 g', attention='')
+            tiles_check('after weigh-out', 'OUT 14.7 % 1024 g', 'IN 1200 g', attention='')
 
         # ---- agent panel (its Anthropic connection), against dev/fake_claude_api.py (ANTHROPIC_BASE_URL set by e2e-test.ps1)
         from PyQt6.QtWidgets import QTextBrowser
@@ -836,7 +973,7 @@ class Driver:
             actions = getattr(aw.ntb, '_actions', {})
             off = [n for n in ('back', 'forward', 'pan', 'zoom') if n in actions and actions[n].isVisible() and not actions[n].isEnabled()]
             self.check(len(off) == 4, f'Pan/Zoom/Back/Forward take no taps while the roaster is on (greyed: {off})')
-            self.check(not aw.qmc.backgroundeventsflag, "background roast's fan/drum event lines off")
+            self.check(aw.qmc.backgroundeventsflag, "background roast's fan and drum changes are drawn (layout defaults)")
             step = self.panel('assist_step')
             from artisanlib import touch_controls
             self.check(step.isVisible() and touch_controls._instance.panel.isAncestorOf(step) and not step.isEnabled(), # noqa: SLF001
@@ -892,6 +1029,7 @@ class Driver:
             ('elements at ON', once(lambda: elements_check('at ON (all on for a new roast)', [True, True, True]))),
             ('layout defaults', once(layout_defaults)),
             ('guide preheat', once(lambda: guide_check('preheat', 'Preheat', 'ET'))),
+            ('preheat estimate', once(preheat_check)),
             ('panel places preheat', once(lambda: panel_places_check('in preheat'))),
             ('auto before START', once(auto_not_before_start)),
             ('START', once(lambda: self.tap(aw.buttonSTARTSTOP, 'START', touch=False))),
@@ -902,13 +1040,21 @@ class Driver:
             ('fan 30', once(lambda: self.drag(aw.slider1, 'fan slider', 30))),
             ('drum 50', once(lambda: self.drag(aw.slider2, 'drum slider', 50))),
             ('charge preset', once(lambda: self.panel_taps(['assist_charge'], 'fan slider', 120, [(23, 8193, 1200)]))),
+            ('charge and drop buttons', once(lambda: self.check(
+                [line.strip() for line in self.panel('assist_charge').text().split('\n')] == ['Charge', f'fan {the_assist().charge_fan}', f'drum {the_assist().charge_drum}']
+                and [line.strip() for line in self.panel('assist_drop').text().split('\n')] == ['Drop', f'fan {the_assist().drop_fan}', f'drum {the_assist().drop_drum}']
+                and self.panel('assist_drop').isVisible() and self.panel('assist_drop').width() >= self.panel('assist_drop').sizeHint().width() - 2,
+                f"Charge and Drop each say what they set, in full ({self.panel('assist_charge').text()!r}, {self.panel('assist_drop').text()!r}, "
+                f"{self.panel('assist_drop').width()} px for {self.panel('assist_drop').sizeHint().width()})"))),
             ('preheat', wait(5)),
             ('charge', once(charge)),
             ('wait charge', ensure_charge),
             ('to TP+60', until_roast(130)),
             ('elements after charge', once(lambda: elements_check('after CHARGE', [True, True, True], [1, 1, 1]))),
-            ('guide drying', once(lambda: guide_check('drying', 'Drying', 'DRY END at', 'Next: Drum 40'))),
+            ('guide drying', once(lambda: guide_check('drying', 'Drying', 'DRY END at'))),
             ('cue on the control', once(cue_check)),
+            ('countdown drying', once(lambda: countdown_check('while drying'))),
+            ('axis labels', once(axis_check)),
             ('legend', once(legend_check)),
             ('panel places drying', once(lambda: panel_places_check('while drying'))),
             ('fan 20', once(lambda: self.drag(aw.slider1, 'fan slider', 20))),
@@ -923,6 +1069,11 @@ class Driver:
             ('auto announces next', auto_announces_next),
             ('auto stopped', wait(7)),
             ('auto stayed stopped', once(auto_stayed_stopped)),
+            ('sounds', once(sounds_check)),
+            ('alert waits', wait(22)),
+            ('alert escalates', once(lambda: self.check(the_assist().alert_level >= 1 and 'manual2' in the_assist().sounds_played,
+                f'an action left undone is asked for harder after a while (level {the_assist().alert_level}, sounds {the_assist().sounds_played[-6:]})'))),
+            ('alert dismissed', once(alert_check)),
             ('to DRY', until_roast(DRY_AT)),
             ('DRY', once(lambda: mark_tap('DRY', 'DRY END', 1, double=True))),
             ('right element off', once(lambda: self.tap(self.panel('assist_element_R'), 'element R'))),
@@ -939,7 +1090,9 @@ class Driver:
             ('drum 25 outcome', wait(1.5)),
             ('check drum 25', once(lambda: check_panel_confirmation('drum', 22, 8193, 250))),
             ('to mid', until_roast(450)),
-            ('guide maillard', once(lambda: guide_check('Maillard', 'Maillard', 'First crack ~', 'Next: Fan to 60 at BT 300'))),
+            ('guide maillard', once(lambda: guide_check('Maillard', 'Maillard', 'First crack ~'))),
+            ('stage marks maillard', once(lambda: stage_check('in Maillard', ['DRY END'], ['DRYING', 'MAILLARD']))),
+            ('countdown maillard', once(lambda: countdown_check('in Maillard'))),
             ('panel places maillard', once(lambda: panel_places_check('in Maillard'))),
             ('shot maillard', once(lambda: self.shot('maillard'))),
             ('elements right off', once(lambda: elements_check('right off', [True, True, False], [1, 1, 1]))),
@@ -954,6 +1107,10 @@ class Driver:
             ('fan 120 again', once(lambda: self.drag(aw.slider1, 'fan slider', 120))),
             ('development', wait(4)),
             ('guide development', once(lambda: guide_check('development', 'Development', 'Drop window'))),
+            ('countdown development', once(lambda: countdown_check('in development'))),
+            ('second crack', once(second_crack)),
+            ('stage marks development', once(lambda: stage_check('in development', ['DRY END', 'FIRST CRACK', '2ND CRACK'],
+                ['DRYING', 'MAILLARD', 'DEVELOPMENT']))),
             ('panel places development', once(lambda: panel_places_check('in development'))),
             ('shot development', once(lambda: self.shot('development'))),
             ('to City', until_roast(650)), # BT 200 to 201: City begins at 200, Half City at 195
@@ -964,8 +1121,11 @@ class Driver:
             ('wait drop', ensure_drop),
             ('roast level drop', once(lambda: roast_level_check('at DROP', (1, 2), in_guide=False))), # BT 204: City+ begins there
             ('cooling', wait(6)),
+            ('drop settings', once(drop_settings_check)),
             ('dialogs', once(dismiss_dialogs)),
             ('guide after drop', once(lambda: guide_check('cool-down', 'Dropped', 'development', 'Weigh out'))),
+            ('no countdown after drop', once(lambda: self.check(the_assist().time_left_label.text() == '',
+                f'after DROP nothing counts down beside the timer ({the_assist().time_left_label.text()!r})'))),
             ('panel places cool-down', once(lambda: panel_places_check('in cool-down'))),
             # after DROP the button shows it done for some seconds without taking a tap (double-tap guard); a person sees
             # COOL END come up, so the test waits for it as well
@@ -973,7 +1133,8 @@ class Driver:
             ('mark button cool', once(lambda: mark_tap('COOL', 'COOL END', 7))),
             ('tiles after drop', once(lambda: tiles_check('after drop', 'OUT weigh', attention='assist_weigh'))),
             ('weigh out', once(weigh_out)),
-            ('panel drum stop', once(lambda: self.panel_taps(['touch_drum_off'], 'drum slider', 30, [(22, 8192, 1)]))),
+            ('panel drum stop', once(lambda: self.panel_taps(['touch_drum_off'], 'drum slider',
+                the_assist().drop_drum if not self.faults else 30, [(22, 8192, 1)]))),
             ('drum off', once(lambda: self.tap(self.panel('touch_drum_off'), 'Drum Off'))),
             ('fan off', once(lambda: self.tap(self.panel('touch_fan_off'), 'Fan Off', touch=False))),
             ('settle off', wait(3)),
@@ -981,7 +1142,11 @@ class Driver:
             ('autosave', wait(5)),
             ('dialogs again', once(dismiss_dialogs)),
             ('layout after OFF', once(lambda: layout_check('after OFF'))),
-            ('guide saved', once(lambda: guide_check('after OFF', 'Last roast', 'Saved'))),
+            ('guide saved', once(lambda: guide_check('after OFF', 'Last roast', 'SAVED', 'India Natural'))),
+            ('save said', once(lambda: self.check('saved' in the_assist().sounds_played,
+                f"the save at the end of the roast is heard (sounds: {the_assist().sounds_played[-5:]})"))),
+            ('saved roast listed', once(lambda: self.check(any(os.path.normcase(os.path.normpath(str(r['path']))) == os.path.normcase(os.path.normpath(str(aw.curFile)))
+                for r in the_assist().history.roasts()), 'the roast just saved is among the roasts to follow, without a restart'))),
             ('tasting', once(tasting_entry)),
             ('tasting recall', once(tasting_recall)),
             ('archive sync', archive_synced), # the roast archive commits and pushes after saves and tastings

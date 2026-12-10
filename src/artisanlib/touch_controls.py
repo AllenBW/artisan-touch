@@ -38,6 +38,8 @@ from PyQt6.QtGui import QAction, QColor, QPainter, QPen, QPaintEvent, QPalette, 
 from PyQt6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QBoxLayout, QSizePolicy, QMessageBox, QScrollArea, QToolButton)
 
+from artisanlib.axis_labels import AxisLabels
+from artisanlib.element_lanes import BACKGROUND_COLOR
 from artisanlib.roast_assist import ATTENTION, BUTTON_MM, GUIDE_ACCENT, RoastAssist, raised
 
 if TYPE_CHECKING:
@@ -77,7 +79,7 @@ LINE_COLORS: Final[dict[str, tuple[str, str]]] = {
 # bump to apply new layout defaults (apply_layout_defaults) on existing profiles, each once. 1: sliders hidden, as the
 # panel's presets and -/+ set fan and drum, and the readings in the row under the top row. 2: the background roast's
 # fan/drum event lines off (its curves and marks stay)
-LAYOUT_VERSION: Final[int] = 2
+LAYOUT_VERSION: Final[int] = 3
 MODBUS_WRITE: Final = re.compile(r'write\w*\(\s*\[\s*(\d+)\s*,\s*(\d+)') # slave and register of a MODBUS write command
 
 _instance: 'TouchControls|None' = None
@@ -467,6 +469,7 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
             column.setSpacing(int(round(2 * mm)))
         left.addWidget(self.assist.guide, 1) # the guide takes the height the column has left: no empty room under it
         left.addWidget(self.assist.queue)
+        left.addWidget(self.assist.second_button)
         left.addWidget(self.assist.step_button)
         left.addWidget(self.assist.elements_bar)
         left.addWidget(self.assist.box)
@@ -507,6 +510,12 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 break
         aw.level1layout.insertWidget(spacer, self.legend, 1)
         aw.level1layout.insertSpacing(spacer, int(round(4 * mm)))
+        # beside the timer, which counts up: the time left to the DROP the roast is aimed at
+        aw.level1layout.insertWidget(max(0, aw.level1layout.indexOf(aw.lcd1widget)), self.assist.time_left_label)
+        aw.qmc.redraw_hooks.append(self.style_background_events)
+        # what the graph's axes are, written on it; the scale of the fan and drum steps up to the highest speed there
+        # is a button for
+        self.axis_labels = AxisLabels(aw.qmc, lambda: max((int(v) for s in self.sections for v in s.preset_buttons), default=0))
         self.readings_always_on()
         if layout_version < LAYOUT_VERSION:
             self.apply_layout_defaults(layout_version)
@@ -626,6 +635,23 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
             self.hand_action.setChecked(self.left_handed)
         self.place_for_hand()
 
+    # The background roast's fan and drum steps, as Artisan draws them with 'background events' on: restyled after each
+    # redraw as its temperature curves are, dashed and thinner, with no markers. Dashed is the background roast,
+    # whatever the line; solid is this one
+    def style_background_events(self) -> None:
+        qmc = self.aw.qmc
+        for line in (qmc.l_backgroundeventtype1dots, qmc.l_backgroundeventtype2dots, qmc.l_backgroundeventtype3dots,
+                qmc.l_backgroundeventtype4dots):
+            if line is not None and not getattr(line, 'touch_styled', False):
+                try:
+                    line.set_linestyle((0, (5, 3)))
+                    line.set_linewidth(max(1.2, 0.6 * float(line.get_linewidth())))
+                    line.set_marker('None')
+                    line.set_alpha(0.9)
+                    line.touch_styled = True # type: ignore[attr-defined] # once per line: Artisan makes them anew with each redraw
+                except Exception as e: # pylint: disable=broad-except
+                    _log.debug(e)
+
     # the readings are always shown: View > Readings is gone, as is its shortcut X (a stray key press hid them)
     def readings_always_on(self) -> None:
         aw = self.aw
@@ -651,6 +677,10 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
             # the background roast's fan and drum steps drew a second set of step lines over the bottom of the graph,
             # under the live ones and the RoR curve (roast #161); its temperature curves and marks are kept
             aw.qmc.backgroundeventsflag = False
+        if applied < 3:
+            # back on, drawn so that they are told apart (style_background_events): to repeat a roast, when the fan,
+            # the drum and the elements were changed in it has to be seen, not only cued
+            aw.qmc.backgroundeventsflag = True
 
     # Artisan 5 shows its dashboard in place of the graph by itself: at start without a last profile, after every
     # RESET, at ON with KeepON. At the roaster that hid the graph and the background roast chosen in the roast setup
@@ -719,11 +749,18 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
                         (qmc.DeltaBTBflag, qmc.backgrounddeltabtcolor, 'ΔBT'), (qmc.DeltaETBflag, qmc.backgrounddeltaetcolor, 'ΔET')):
                     if drawn:
                         items.append(('dashed', str(color), f'{name} {what}', 1))
+                if qmc.backgroundeventsflag: # its fan and drum steps, and its elements in the lanes
+                    for s in self.sections:
+                        if s.n < len(qmc.showEtypes) and qmc.showEtypes[s.n]:
+                            items.append(('dashstep', s.event_color(), f'{name} {s.name}', 1))
             for s in self.sections:
                 if s.n < len(qmc.showEtypes) and qmc.showEtypes[s.n]:
                     items.append(('step', s.event_color(), s.name, 2))
             if self.assist.elements_bar.isVisible():
                 items.append(('bar', '#e05a3c', 'Element on', 2))
+            if qmc.background and qmc.backgroundpath and any(self.assist.lanes.background_periods()):
+                bg = self.assist.background_entry() # the pale strip along the bottom of an element's lane
+                items.append(('strip', BACKGROUND_COLOR, (f"#{bg['name'].split(' ')[0]}" if bg is not None else 'Background') + ' element', 2))
         except Exception as e: # pylint: disable=broad-except
             _log.debug(e)
         return items
@@ -966,13 +1003,14 @@ class GraphLegend(QWidget):
             placed[row] += 1
             mid = y + line_h / 2
             pen = QPen(QColor(color))
-            pen.setWidthF({'thick': 4.0, 'solid': 2.5, 'thin': 1.5, 'dashed': 2.0, 'step': 2.0, 'bar': line_h * 0.55}.get(kind, 2.0))
-            if kind == 'dashed':
+            pen.setWidthF({'thick': 4.0, 'solid': 2.5, 'thin': 1.5, 'dashed': 2.0, 'step': 2.0, 'dashstep': 1.5, 'bar': line_h * 0.55,
+                'strip': line_h * 0.2}.get(kind, 2.0))
+            if kind in {'dashed', 'dashstep'}:
                 pen.setStyle(Qt.PenStyle.DashLine)
-            if kind == 'bar':
+            if kind in {'bar', 'strip'}:
                 pen.setCapStyle(Qt.PenCapStyle.FlatCap)
             painter.setPen(pen)
-            if kind == 'step':
+            if kind in {'step', 'dashstep'}:
                 low, high, half = mid + line_h * 0.22, mid - line_h * 0.22, x + sample_w / 2
                 painter.drawPolyline(QPolygonF([QPointF(x, low), QPointF(half, low), QPointF(half, high), QPointF(x + sample_w, high)]))
             else:

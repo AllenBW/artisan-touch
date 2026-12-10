@@ -4,7 +4,7 @@ Tests how the on periods of the heating elements are worked out from the Element
 and their summary relative to CHARGE.
 """
 
-from artisanlib.element_lanes import ELEMENTS_EVENT_TYPE, Period, element_periods, parse_state, state_text, summary
+from artisanlib.element_lanes import ELEMENTS_EVENT_TYPE, Period, clipped, element_periods, parse_state, state_text, summary
 
 
 class TestState:
@@ -59,3 +59,11 @@ class TestSummary:
 
     def test_still_recording(self) -> None:
         assert summary([[(0., None)], [], []], 20., None)['left'] == {'on_periods': [{'on': 0., 'off': None}], 'on_time_s': 0.}
+
+
+def test_clipped_to_a_roast() -> None:
+    # the background roast's periods between its CHARGE (100) and its DROP (800): on before CHARGE, off at 600; a
+    # second one still on at the end; a third one over before CHARGE
+    periods:list[list[Period]] = [[(20.0, 600.0)], [(20.0, None)], [(10.0, 90.0), (700.0, 900.0)]]
+    assert clipped(periods, 100.0, 800.0) == [[(100.0, 600.0)], [(100.0, 800.0)], [(700.0, 800.0)]]
+    assert clipped([[], [], []], 0.0, 10.0) == [[], [], []]

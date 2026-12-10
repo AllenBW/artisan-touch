@@ -31,6 +31,8 @@ import subprocess
 from pathlib import Path
 from typing import Final, TYPE_CHECKING
 
+from artisanlib.roast_history import NOT_ROASTS_DIR
+
 from PyQt6.QtCore import QObject, QSettings, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import QApplication
@@ -83,8 +85,8 @@ class RoastArchive:
 
     def saved(self) -> None:
         cur = str(getattr(self.aw, 'curFile', '') or '')
-        if cur.lower().endswith('.alog') and os.path.isfile(cur):
-            self.extra.add(cur)
+        if cur.lower().endswith('.alog') and os.path.isfile(cur) and os.path.basename(os.path.dirname(cur)) != NOT_ROASTS_DIR:
+            self.extra.add(cur) # a recording without a roast in it is not archived
         self.timer.start(DEBOUNCE_MS)
 
     def schedule(self, delay_ms:int = DEBOUNCE_MS) -> None:

@@ -37,6 +37,16 @@ def normalize_bean(name:str) -> str:
     return ' '.join(str(name or '').replace('\\n', ' ').split()).lower()
 
 
+NOT_ROASTS_DIR: Final[str] = 'not roasts' # in the roast folder: recordings saved at OFF that have no roast in them
+
+
+def is_roast(summary:dict[str, Any]) -> bool:
+    """Whether a saved recording is a roast: the beans came out (a DROP), or there is a roasted weight (two old roasts
+    lack a mark). A recording of the roaster heating up, or of a door taken for a CHARGE, is neither: it is not listed,
+    not followed, and not counted in the medians."""
+    return bool(summary.get('drop_time')) or bool(summary.get('weight_out_g'))
+
+
 def summarize(profile:dict[str, Any], path:str) -> dict[str, Any]:
     computed = profile.get('computed', {}) or {}
     weight = profile.get('weight', [0, 0, 'g']) or [0, 0, 'g']
@@ -78,6 +88,7 @@ class RoastHistory:
 
     def __init__(self, folder:str, cache_file:str|None) -> None:
         self.folder = folder
+        self.extra:list[str] = [] # roasts saved outside the folder in this session (include())
         self.cache_file = cache_file
         self.lock = threading.Lock()
         self.entries:dict[str, dict[str, Any]] = {} # path -> summary (with '_key': [size, mtime])
@@ -101,11 +112,24 @@ class RoastHistory:
             except Exception as e: # pylint: disable=broad-except
                 _log.debug(e)
 
+    # A roast saved outside the folder (File > Save As, another autosave path) is listed too from the next refresh on,
+    # for this session: the roast just made is the one to follow next, wherever it was saved
+    def include(self, path:str) -> None:
+        path = os.path.normpath(path)
+        try:
+            inside = bool(self.folder) and os.path.normcase(os.path.dirname(path)) == os.path.normcase(os.path.normpath(self.folder))
+        except Exception as e: # pylint: disable=broad-except
+            _log.debug(e)
+            inside = False
+        if not inside and path.lower().endswith('.alog') and path not in self.extra:
+            self.extra.append(path)
+
     # (re)reads new or changed files; returns the number of files read
     def refresh(self) -> int:
         read = 0
         try:
             files = [str(p) for p in Path(self.folder).glob('*.alog')] if self.folder and os.path.isdir(self.folder) else []
+            files += [path for path in self.extra if os.path.isfile(path)]
         except Exception as e: # pylint: disable=broad-except
             _log.debug(e)
             return 0
@@ -134,7 +158,7 @@ class RoastHistory:
 
     def roasts(self) -> list[dict[str, Any]]:
         with self.lock:
-            items = list(self.entries.values())
+            items = [r for r in self.entries.values() if is_roast(r)]
         return sorted(items, key=lambda r: (r.get('epoch') or 0), reverse=True) # newest first
 
     def beans(self) -> list[str]:

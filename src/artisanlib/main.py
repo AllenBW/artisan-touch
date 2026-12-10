@@ -209,6 +209,7 @@ except Exception: # pylint: disable=broad-except
 
 from artisanlib.pid_control import PIDcontrol, FujiPID, DtaPID
 from artisanlib.atypes import (ProfileData, ComputedProfileInformation, RecentRoast, CurveSimilarity, ProductionData, ProductionDataStr, Wheel)
+from artisanlib.roast_history import NOT_ROASTS_DIR
 from artisanlib.util import (appFrozen, uchr, decodeLocal, decodeLocalStrict, encodeLocal, encodeLocalStrict, s2a, fill_gaps,
         deltaLabelPrefix, deltaLabelUTF8, deltaLabelBigPrefix, stringfromseconds, stringtoseconds,
         fromFtoCstrict, fromCtoFstrict, RoRfromFtoCstrict, RoRfromCtoFstrict,
@@ -13674,6 +13675,15 @@ class ApplicationWindow(QMainWindow):
                 filename_path = os.path.join(self.qmc.autosavepath,filename)
                 oldDir = str(QDir.current())
                 res = QDir.setCurrent(self.qmc.autosavepath)
+                # Artisan Touch: a recording with no DROP and no roasted weight is no roast (the roaster was watched heating
+                # up, or a door opened was taken for a CHARGE). It is kept, in a folder of its own, where it is not listed
+                # among the roasts, not counted and not archived
+                if res and not interactive and self.qmc.timeindex[6] <= 0 and not self.qmc.weight[1]:
+                    try:
+                        os.makedirs(os.path.join(self.qmc.autosavepath, NOT_ROASTS_DIR), exist_ok=True)
+                        filename_path = os.path.join(self.qmc.autosavepath, NOT_ROASTS_DIR, filename)
+                    except Exception as e: # pylint: disable=broad-except
+                        _log.exception(e)
                 if res:
                     #write
                     pf = self.getProfile(generate_hash=True)

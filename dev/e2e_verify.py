@@ -229,7 +229,7 @@ def main() -> None:
         timex, bt = profile['timex'], profile['temp2']
         stats['alog'] = {'file': alog_p.name, 'samples': len(timex), 'samplinginterval': profile.get('samplinginterval'),
             'timeindex': profile['timeindex'], 'events': len(profile.get('specialevents', []))}
-        auto_marks = {r['mark'] for r in driver if r['action'] == 'mark_seen'}
+        auto_marks = {r['mark'] for r in driver if r['action'] == 'mark_seen' and r.get('auto', True)}
         taps = {r['target']: r['epoch'] for r in driver if r['action'] == 'tap'}
         sim = {r['command']: r['epoch'] for r in driver if r['action'] == 'sim'}
         for i, m in enumerate(MARKS):
@@ -331,7 +331,7 @@ def main() -> None:
             rep.check('MCP server', 'note added through MCP saved with the roast', 'probe note from e2e' in notes, notes[-120:])
             rep.check('roast plan', 'the plan the roast was aimed at is in its notes', '[plan] Actions: BT 300: Fan to 60' in notes, notes[:200])
             rep.check('roast plan', 'what AUTO set, and the cue left undone, are in its notes',
-                '[auto] Drum 40 (plan, 0:50)' in notes and '[cue] not done: Drum 45 (plan, 1:00)' in notes, notes[:300])
+                '[auto] Drum 40 (plan, 0:50)' in notes and '[cue] dismissed, not done: Drum 45 (plan, 1:00)' in notes, notes[:300])
         plans_p = folder / 'bean-plans.json'
         try:
             plans = json.loads(plans_p.read_text(encoding='utf-8-sig')).get('plans', []) if plans_p.exists() else []

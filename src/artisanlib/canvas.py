@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     import numpy.typing as npt # pylint: disable=unused-import
     from PyQt6.QtGui import QResizeEvent # pylint: disable=unused-import
 
+from artisanlib.break_confirm import BreakConfirm, CHARGE_FALL, DROP_FALL
 from artisanlib.util import (to_ascii, uchr, fill_gaps, deltaLabelPrefix, deltaLabelUTF8, deltaLabelMathPrefix, stringfromseconds,
         fromFtoC, fromFtoCstrict, fromCtoF, fromCtoFstrict, RoRfromFtoC, RoRfromFtoCstrict, RoRfromCtoF, RoRfromCtoFstrict, toInt, toString,
         toFloat, application_base_name, getResourcePath, getDirectory, convertWeight, right_to_left, float2str,
@@ -310,7 +311,7 @@ class tgraphcanvas(QObject):
         'swapdeltalcds', 'PIDbuttonflag', 'Controlbuttonflag', 'deltaETfilter', 'deltaBTfilter', 'curvefilter', 'deltaETspan', 'deltaBTspan',
         'deltaETsamples', 'deltaBTsamples', 'profile_sampling_interval', 'background_profile_sampling_interval', 'profile_meter', 'optimalSmoothing', 'polyfitRoRcalc',
         'patheffects', 'graphstyle', 'graphfont', 'buttonvisibility', 'buttonactions', 'buttonactionstrings', 'extrabuttonactions', 'extrabuttonactionstrings',
-        'xextrabuttonactions', 'xextrabuttonactionstrings', 'chargeTimerFlag', 'autoChargeFlag', 'autoDropFlag', 'autoChargeMode', 'autoDropMode', 'autoChargeIdx', 'autoDropIdx', 'markTPflag',
+        'xextrabuttonactions', 'xextrabuttonactionstrings', 'chargeTimerFlag', 'autoChargeFlag', 'autoDropFlag', 'autoChargeMode', 'autoDropMode', 'charge_break', 'drop_break', 'autoChargeIdx', 'autoDropIdx', 'markTPflag',
         'autoDRYflag', 'autoFCsFlag', 'autoCHARGEenabled', 'autoDRYenabled', 'autoFCsenabled', 'autoDROPenabled', 'projectionconstant',
         'projectionmode', 'transMappingMode', 'weight', 'end_weight_est', 'roasted_defects_weight', 'volume', 'density', 'roasted_defects_mode', 'density_roasted', 'volumeCalcUnit', 'volumeCalcWeightInStr',
         'volumeCalcWeightOutStr', 'container_names', 'container_weights', 'specialevents', 'etypes', 'etypesdefault',
@@ -1371,6 +1372,9 @@ class tgraphcanvas(QObject):
         self.autoDropMode: int = 0
         #autodetected CHARGE and DROP index
         self.autoChargeIdx:int = 0 # if positive it holds the autoCHARGE index, if negative, autoCHARGE is disabled
+        # Artisan Touch: a break of BT is marked as CHARGE or DROP only once BT has fallen far enough (break_confirm.py)
+        self.charge_break:BreakConfirm = BreakConfirm(CHARGE_FALL)
+        self.drop_break:BreakConfirm = BreakConfirm(DROP_FALL)
         self.autoDropIdx:int = 0 # if positive it holds the autoDROP index, if negative, autoDROP is disabled
 
         self.markTPflag:bool = True # user setting if TP should be marked or not
@@ -4920,12 +4924,19 @@ class tgraphcanvas(QObject):
 
                         # autodetect CHARGE event
                         # only if BT > 77C/170F
+                        # Artisan Touch: a BT break is a candidate. It is marked, at the break, once BT has fallen far enough
+                        # for beans to have gone in: a door opened or the fan set makes a break too (break_confirm.py)
                         if self.autoChargeIdx == 0 and self.autoChargeFlag and self.autoCHARGEenabled and self.timeindex[0] < 0 and length_of_qmc_timex >= 5 and \
-                            ((self.mode == 'C' and sample_temp2[-1] > 77) or (self.mode == 'F' and sample_temp2[-1] > 170)):
-                            b = self.aw.BTbreak(length_of_qmc_timex - 1,event='CHARGE') # call BTbreak with last index
-                            if b > 0:
-                                # we found a BT break at the current index minus b
-                                self.autoChargeIdx = length_of_qmc_timex - b
+                            (self.charge_break.pending() or (self.mode == 'C' and sample_temp2[-1] > 77) or (self.mode == 'F' and sample_temp2[-1] > 170)):
+                            if not self.charge_break.pending():
+                                b = self.aw.BTbreak(length_of_qmc_timex - 1,event='CHARGE') # call BTbreak with last index
+                                if b > 0:
+                                    # we found a BT break at the current index minus b
+                                    self.charge_break.propose(length_of_qmc_timex - b, sample_timex, sample_temp2)
+                                    self.aw.sendmessageSignal.emit('BT is falling: CHARGE is marked if it keeps falling (tap CHARGE to mark it now)', True, None)
+                            charge_idx = self.charge_break.check(sample_timex[-1], sample_temp2[-1], 1.8 if self.mode == 'F' else 1.0)
+                            if charge_idx is not None:
+                                self.autoChargeIdx = charge_idx
                                 self.markChargeSignal.emit(False) # this queues an event which forces a realignment/redraw by resetting the cache ax_background and fires the CHARGE action
 
                         elif self.TPalarmtimeindex is None and self.timeindex[0] > -1 and len(sample_timex)>0 and ((sample_timex[-1] - sample_timex[self.timeindex[0]]) > self.TP_max_roasttime):
@@ -4950,13 +4961,19 @@ class tgraphcanvas(QObject):
 
                         # autodetect DROP event
                         # only if 7min into roast and BT>160C/320F
+                        # Artisan Touch: as for CHARGE, a BT break is a candidate, marked at the break once BT has fallen far
+                        # enough for the beans to be out: the door opened for a look makes a break too
                         if self.autoDropIdx == 0 and self.autoDropFlag and self.autoDROPenabled and self.timeindex[0] > -1 and self.timeindex[6] == 0 and \
-                            length_of_qmc_timex >= 5 and ((self.mode == 'C' and sample_temp2[-1] > 160) or (self.mode == 'F' and sample_temp2[-1] > 320)) and\
-                            ((sample_timex[-1] - sample_timex[self.timeindex[0]]) > 7*60):
-                            b = self.aw.BTbreak(length_of_qmc_timex - 1,event='DROP') # call BTbreak with last index
-                            if b > 0:
-                                # we found a BT break at the current index minus b
-                                self.autoDropIdx = length_of_qmc_timex - b
+                            length_of_qmc_timex >= 5 and (self.drop_break.pending() or (((self.mode == 'C' and sample_temp2[-1] > 160) or (self.mode == 'F' and sample_temp2[-1] > 320)) and\
+                            ((sample_timex[-1] - sample_timex[self.timeindex[0]]) > 7*60))):
+                            if not self.drop_break.pending():
+                                b = self.aw.BTbreak(length_of_qmc_timex - 1,event='DROP') # call BTbreak with last index
+                                if b > 0:
+                                    # we found a BT break at the current index minus b
+                                    self.drop_break.propose(length_of_qmc_timex - b, sample_timex, sample_temp2)
+                            drop_idx = self.drop_break.check(sample_timex[-1], sample_temp2[-1], 1.8 if self.mode == 'F' else 1.0)
+                            if drop_idx is not None:
+                                self.autoDropIdx = drop_idx
                                 self.markDropSignal.emit(False)
                         #check for autoDRY: # only after CHARGE and TP and before FCs if not yet set
                         if self.autoDRYflag and self.autoDRYenabled and self.TPalarmtimeindex and self.timeindex[0] > -1 and not self.timeindex[1] and not self.timeindex[2] and sample_temp2[-1] >= self.phases[1]:
@@ -8079,6 +8096,8 @@ class tgraphcanvas(QObject):
             #autodetected CHARGE and DROP index
             self.autoChargeIdx = 0
             self.autoDropIdx = 0
+            self.charge_break.clear()
+            self.drop_break.clear()
 
             self.l_annotations = [] # initiate the event annotations
             # we initialize the annotation position dict of the foreground profile

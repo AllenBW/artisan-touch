@@ -3,8 +3,10 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from artisanlib.bean_plans import (BeanPlans, CUE_MAX, at_level, clean, describe, level_index, next_action, note, outcome, parse_at, save_lesson,
-    scaled, seconds, summary)
+    scaled, seconds, summary, time_to)
 
 PLAN = {
     'bean': 'Honduras  Pacavita Washed',
@@ -219,6 +221,29 @@ def test_outcome_and_saving_lessons(tmp_path:Path) -> None:
     assert not save_lesson(str(path), 'Other', {'text': '   '})
     assert not save_lesson(str(tmp_path / 'missing.json'), 'Other', {'text': 'x'})
     assert not [p for p in tmp_path.iterdir() if p.suffix == '.tmp']
+
+
+def test_time_to_a_temperature() -> None:
+    # ET from 150 at 12 degrees a minute, a reading every 2 s: 195 is 45 degrees away
+    times = [2.0 * i for i in range(61)]
+    rate, left = time_to(times, [150 + 0.4 * i for i in range(61)], 195 + 24)
+    assert rate is not None and left is not None and abs(rate - 12) < 0.01 and abs(left - 225) < 0.5
+    # a heater that cycles (two degrees up and down on the way) does not throw the line through the readings
+    rate, left = time_to(times, [150 + 0.4 * i + (2 if i % 10 < 5 else 0) for i in range(61)], 219)
+    assert rate is not None and left is not None and 10 < rate < 14 and 180 < left < 280
+    # only the last minute and a half counts: flat before, rising now
+    rate, _ = time_to([2.0 * i for i in range(200)], [100.0] * 150 + [100 + 0.5 * i for i in range(50)], 300)
+    assert rate is not None and rate > 13
+    # at the target, falling, or hardly rising: a rate, and no time
+    assert time_to(times, [200 + 0.4 * i for i in range(61)], 195)[1] is None
+    assert time_to(times, [200 - 0.4 * i for i in range(61)], 250)[1] is None
+    assert time_to(times, [150 + 0.005 * i for i in range(61)], 195) == (pytest.approx(0.15), None)
+    # too little to tell: few readings, a short span, readings that are missing
+    assert time_to([0.0, 2.0, 4.0], [150.0, 151.0, 152.0], 195) == (None, None)
+    assert time_to([float(i) for i in range(20)], [150.0 + i for i in range(20)], 195) == (None, None)
+    assert time_to(times, [-1] * 61, 195) == (None, None)
+    assert time_to(times, [None] * 61, 195) == (None, None)
+    assert time_to([], [], 195) == (None, None)
 
 
 def test_at_the_level_chosen() -> None:
