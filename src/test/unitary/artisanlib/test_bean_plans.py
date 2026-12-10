@@ -237,7 +237,8 @@ def test_time_to_a_temperature() -> None:
     # at the target, falling, or hardly rising: a rate, and no time
     assert time_to(times, [200 + 0.4 * i for i in range(61)], 195)[1] is None
     assert time_to(times, [200 - 0.4 * i for i in range(61)], 250)[1] is None
-    assert time_to(times, [150 + 0.005 * i for i in range(61)], 195) == (pytest.approx(0.15), None)
+    slow_rate, slow_time = time_to(times, [150 + 0.005 * i for i in range(61)], 195)
+    assert slow_rate == pytest.approx(0.15) and slow_time is None
     # too little to tell: few readings, a short span, readings that are missing
     assert time_to([0.0, 2.0, 4.0], [150.0, 151.0, 152.0], 195) == (None, None)
     assert time_to([float(i) for i in range(20)], [150.0 + i for i in range(20)], 195) == (None, None)
