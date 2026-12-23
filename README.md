@@ -15,9 +15,9 @@ No change reaches the roaster until it has passed an end-to-end test against a s
 
 It was built for, and is used with, a Coffee-Tech FZ94 EVO, run from a Windows touch screen over Modbus. Most of it works with any roaster Artisan can talk to; [the parts that are specific to that machine](#using-it-with-another-roaster) are listed below.
 
-![Artisan Touch during a simulated roast: element buttons and the large DROP button along the top, the roast level badge (City) with the countdown to City+, the guide with the drop window, and fan and drum controls on the right](doc/artisan-touch/roast-screen.png)
+![Artisan Touch during a simulated roast: the graph with the stages in their colours on the left; on the right the readings with BT the largest, the guide with the drop window, the list of what to do, the large DROP button, the heating elements, and the fan and drum controls](doc/artisan-touch/roast-screen.png)
 
-*Late in development, during a simulated roast. Along the top: the heating elements, the next roast mark as one large button, and the roast level (City) with its countdown. Right: the guide, with the drop window against the background roast, and the fan and drum controls.*
+*Late in development, during a simulated roast. Along the top: the names of the lines, the roast level (City) with the countdown to City+, and the time. Right: the readings, the guide with the drop window, what to do next, the next roast mark as one large button, the heating elements, and the fan and drum controls.*
 
 > **Not an Artisan release.** There are no builds yet: you run it from source, and it's only tested on Windows. For Artisan itself, use the [official downloads](https://artisan.tools/download/).
 
@@ -117,3 +117,5 @@ License
 -------
 
 Distributed under the same [GNU Affero General Public License v3](LICENSE) as Artisan. The changes are by [AllenBW](https://github.com/AllenBW), starting 23 October 2026. `git log --first-parent 9f214d02d..` lists every one (upstream merges show as one entry each).
+
+The roast screen's typeface is [Barlow](https://github.com/jpt/barlow) by The Barlow Project Authors, under the [SIL Open Font License 1.1](src/includes/BarlowTouch-OFL.txt).

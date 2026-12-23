@@ -25,6 +25,7 @@
 import os
 import functools
 from pathlib import Path
+from artisanlib import touch_theme
 from artisanlib.util import createGradient, getResourcePath
 
 
@@ -281,8 +282,14 @@ def artisan_event_button_style(min_width:int, min_height:int, padding:int, defau
 """
 
 
-@functools.lru_cache
+# fork: with the touch panel, the main buttons look like the panel's (artisanlib/touch_theme.py)
 def push_button_style(simulator:bool, button:str, min_height:int, min_width:int, font_size:int, border_radius:int) -> str:
+    if touch_theme.T.active and not simulator:
+        return touch_theme.top_button(button, min_height, min_width, font_size)
+    return main_push_button_style(simulator, button, min_height, min_width, font_size, border_radius)
+
+@functools.lru_cache
+def main_push_button_style(simulator:bool, button:str, min_height:int, min_width:int, font_size:int, border_radius:int) -> str:
     # defaults for regular mode:
     color = '#FCFCFC'
     color_disabled = 'darkgrey'
@@ -1007,7 +1014,7 @@ def qlcd_style(color:str, background_color:str, border:bool) -> str:
     return f"""
         QLCDNumber, MyQLCDNumber {{
             border-width: {'1' if border else '0'};
-            border-color: {color};
+            border-color: {touch_theme.T.line if touch_theme.T.active else color};
             border-radius: 8;
             color: {color};
             background-color: {background_color};

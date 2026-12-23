@@ -101,6 +101,11 @@ cp includes/xkcd-script.ttf dist
 cp includes/Nunito-Regular.ttf dist
 cp includes/Nunito-SemiBold.ttf dist
 cp includes/Nunito-ExtraBold.ttf dist
+cp includes/BarlowTouch-Regular.ttf dist
+cp includes/BarlowTouch-Bold.ttf dist
+cp includes/BarlowTouchCondensed-Regular.ttf dist
+cp includes/BarlowTouchCondensed-Bold.ttf dist
+cp includes/BarlowTouch-OFL.txt dist
 cp includes/NotoSansMono-Regular.ttf dist
 cp includes/alarmclock.eot dist
 cp includes/alarmclock.svg dist

@@ -47,7 +47,7 @@ from typing import Final, Any, TYPE_CHECKING, override
 from collections.abc import Callable
 
 from PyQt6.QtCore import Qt, QObject, QRectF, QSettings, QSize, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QResizeEvent, QMouseEvent, QPaintEvent, QPainter, QPen, QFont, QFontMetrics
+from PyQt6.QtGui import QColor, QResizeEvent, QMouseEvent, QPaintEvent, QPainter, QPen, QFontMetrics
 from PyQt6.QtWidgets import (QApplication, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QDialog, QComboBox, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QButtonGroup)
 
@@ -61,6 +61,7 @@ from artisanlib.roast_cues import (ELEMENT_NAMES, background_cues, controls_of, 
 from artisanlib.stage_marks import StageMarks
 from artisanlib.roast_history import RoastHistory, normalize_bean
 from artisanlib.roast_level import ROAST_LEVELS, ROAST_LEVEL_ETA_WARN, ROAST_LEVEL_ETA_SHOWN
+from artisanlib.touch_theme import T, SANS, CONDENSED, RADIUS, CARD_RADIUS, raised, filled, resting, dialog_style, dialog_room, font as theme_font
 from artisanlib.tasting_log import TastingLog, TastingDialog, default_path as tasting_log_path
 from artisanlib.util import getDataDirectory
 
@@ -75,7 +76,6 @@ GUIDE_LINES: Final[int] = 6 # the guide's least height in lines: it never pushes
 ACTION_ROWS: Final[int] = 5 # the list of what is to do under the guide: this many moves, one a row
 RECENT_BEANS: Final[int] = 6 # beans offered as buttons under the bean field of the roast setup
 RECENT_BEAN_CHARS: Final[int] = 30 # of a bean's name on its button
-ACTION_LATER: Final[str] = '#a8a8a8' # the moves after the next action: there, and not asking to be read yet
 # AUTO: how long a change the app is about to make to the fan or the drum is announced before it is made. A tap on AUTO
 # in that time stops it and disarms; a tap on that control leaves the control to the operator
 CUE_REPEAT_S: Final[float] = 15.0 # the sound for something the operator has to do is repeated this often while it is not done
@@ -103,20 +103,19 @@ AUTO_DELAY_S: Final[float] = 5.0
 # the roast marks in the order they are made, as one large button that always shows the next one:
 # (timeindex slot, label, what it starts, Artisan's own mark function, color)
 MARK_STEPS: Final[list[tuple[int, str, str, str, str]]] = [
-    (0, 'CHARGE', 'auto when the beans go in', 'markCharge', '#55697f'),
-    (1, 'DRY END', 'starts Maillard', 'markDryEnd', '#a8831f'),
-    (2, 'FIRST CRACK', 'starts development', 'mark1Cstart', '#b0562a'),
-    (6, 'DROP', 'starts cooling', 'markDrop', '#3b8a4b'),
-    (7, 'COOL END', 'ends the roast', 'markCoolEnd', '#2f6fb0'),
+    (0, 'CHARGE', 'auto when the beans go in', 'markCharge', '#566b82'),
+    (1, 'DRY END', 'starts Maillard', 'markDryEnd', '#e3b341'),
+    (2, 'FIRST CRACK', 'starts development', 'mark1Cstart', '#b0522a'),
+    (6, 'DROP', 'starts cooling', 'markDrop', '#2f8049'),
+    (7, 'COOL END', 'ends the roast', 'markCoolEnd', '#2f6fa8'),
 ]
 # after a mark the button shows it done, and takes no tap, for this long: a double tap (or a tap just as CHARGE or
 # DROP is detected automatically) never marks the next event as well
 UNDO_MARKS: Final[tuple[tuple[int, str, str], ...]] = ((0, 'CHARGE', 'markCharge'), (1, 'DRY END', 'markDryEnd'),
     (2, '1ST CRACK', 'mark1Cstart'), (4, '2ND CRACK', 'mark2Cstart'), (6, 'DROP', 'markDrop'), (7, 'COOL END', 'markCoolEnd'))
 MARK_LOCK_S: Final[float] = 6.0
+SECOND_COLOR: Final[str] = '#7a4226' # second crack: darker than first crack
 TARE_DEFAULT: Final[float] = 1246.0 # the FZ94 cooling container, until a weigh-out stores another weight
-ATTENTION: Final[str] = '#d9822b'
-GUIDE_ACCENT: Final[str] = '#3b8eea' # the guide's caption and edge: where to look for what to do next
 # the height of the panel's buttons in mm: the panel has the screen's whole height for its two columns, and a taller
 # button is a surer tap (it was 9 to 10 mm while everything shared one column)
 BUTTON_MM: Final[float] = 12.5
@@ -135,17 +134,6 @@ SPARE_FIRST: Final[str] = '\x01'
 SPARE_NEXT: Final[str] = '\x03'
 SPARE_END: Final[str] = '\x02'
 UNIT_GRAMS: Final[dict[str, float]] = {'g': 1.0, 'kg': 1000.0, 'lb': 453.592, 'oz': 28.3495}
-
-
-# What can be pressed looks raised: a light edge above and left, a dark one below and right, lighter at the top than at
-# the bottom, and the other way round while pressed. What only shows a value (the guide, a reading, a set value) is
-# flat and has no edge. The edges are one pixel, as the plain border before: no button changes its size
-def raised(selector:str = 'QPushButton') -> str:
-    return (f' {selector} {{ border: 1px solid rgba(128,128,128,0.55); border-top-color: rgba(255,255,255,0.50);'
-        ' border-left-color: rgba(255,255,255,0.32); border-bottom-color: rgba(0,0,0,0.70); border-right-color: rgba(0,0,0,0.55);'
-        ' background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 rgba(170,170,170,0.36), stop:1 rgba(110,110,110,0.14)); }'
-        f' {selector}:pressed {{ border-top-color: rgba(0,0,0,0.70); border-left-color: rgba(0,0,0,0.55);'
-        ' border-bottom-color: rgba(255,255,255,0.45); border-right-color: rgba(255,255,255,0.30); background: rgba(128,128,128,0.50); }')
 
 
 def grams_per_unit(unit:Any) -> float:
@@ -245,7 +233,7 @@ class Tile(QPushButton):
 
 
 class AutoButton(QPushButton):
-    """The AUTO button. While it is armed (checked) a dashed white border runs around it: something that moves says
+    """The AUTO button. While it is armed (checked) a dashed border runs around it: something that moves says
     'this is running' where a colour alone says 'this is on', and it is seen from the corner of the eye."""
 
     def __init__(self) -> None:
@@ -274,14 +262,14 @@ class AutoButton(QPushButton):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # white on the armed button's orange; orange on the white it has while a change is announced
-        pen = QPen(QColor(ATTENTION) if self.property('announcing') else QColor(255, 255, 255, 235))
+        # dark on the armed button's amber; amber on the white it has while a change is announced
+        pen = QPen(QColor(T.attention_fill) if self.property('announcing') else QColor(T.on_attention))
         pen.setWidthF(3.0)
         pen.setDashPattern([4.0, 4.0])
         pen.setDashOffset(-self.phase)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(4.5, 4.5, -4.5, -4.5), 5, 5)
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(4.5, 4.5, -4.5, -4.5), RADIUS - 4, RADIUS - 4)
         painter.end()
 
 
@@ -372,6 +360,7 @@ class PlanDialog(QDialog):
         buttons.addStretch(1)
         buttons.addWidget(close)
         layout = QVBoxLayout(self)
+        dialog_room(layout, mm)
         layout.addWidget(text, 1)
         layout.addLayout(buttons)
         self.resize(int(170 * mm), int(120 * mm))
@@ -480,7 +469,6 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         if len(aw.qmc.showEtypes) > ELEMENTS_EVENT_TYPE:
             aw.qmc.showEtypes[ELEMENTS_EVENT_TYPE] = False
 
-        h = int(round(BUTTON_MM * mm)) # touch target height
         t = int(round(9 * mm)) # what the guide's text sizes are taken from: they do not grow with the buttons
         self.guide = GuideLabel()
         self.guide.on_tap = self.open_plan
@@ -491,45 +479,31 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.guide.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.guide.setTextFormat(Qt.TextFormat.RichText)
         self.guide.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.text_px = t
         guide_px = int(t * 0.38)
-        # it says it is the guide, and what its targets are from: a caption in its top edge and a coloured left edge
+        # it says it is the guide, and what its targets are from: a caption in its top edge, in the guide's own colour
         # (in the first roast with a plan it was not clear where the guidance was, nor that the box of text was it)
-        caption_px = int(t * 0.24)
-        caption_font = QFont(self.guide.font())
-        caption_font.setPixelSize(caption_px)
-        caption_font.setBold(True)
-        caption_h = QFontMetrics(caption_font).lineSpacing()
-        edge = max(3, int(round(0.7 * mm)))
-        self.guide.setStyleSheet(f'QLabel#assist_guide {{ font-size: {guide_px}px; padding: {int(mm)}px; padding-top: {caption_h + int(mm)}px;'
-            f' padding-left: {int(mm) + edge}px; border-radius: 0px; border: none;'
-            f' border-left: {edge}px solid {GUIDE_ACCENT}; background: rgba(128,128,128,0.10); }}'
-            f' QLabel#assist_guide[flash="true"] {{ border: none; border-left: {edge}px solid {ATTENTION};'
-            f' background: {ATTENTION}; color: white; }}'
-            f' QLabel#assist_guide_caption {{ font-size: {caption_px}px; font-weight: bold; color: {GUIDE_ACCENT}; padding: 0px;'
-            ' border: none; background: transparent; }'
-            ' QLabel#assist_guide[flash="true"] QLabel#assist_guide_caption { color: white; }'
-            f' QLabel#assist_guide_opens {{ font-size: {int(t * 0.30)}px; color: rgba(170,170,170,1); padding: 0px; border: none;'
-            ' background: transparent; }')
+        self.caption_px = int(t * 0.27)
+        caption_h = QFontMetrics(theme_font(self.caption_px, True)).lineSpacing()
+        self.caption_h = caption_h
         self.guide_caption = QLabel('GUIDE', self.guide)
         self.guide_caption.setObjectName('assist_guide_caption')
         self.guide_caption.setTextFormat(Qt.TextFormat.PlainText) # it names roasts and beans: never as markup
         self.guide_caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.guide_caption.move(int(mm) + 2 * edge, max(1, int(mm) // 2))
+        self.guide_caption.move(int(round(2 * mm)), int(mm))
         # a height its text has no say in: in roast #161 the guide grew from two lines to five and back, and the preset
         # buttons under it were up to 9 mm (nearly a button's height) from where they had been at their previous tap.
         # It has room for GUIDE_LINES lines at the least, and takes what its column has left over (GuideLabel)
-        font = QFont(self.guide.font())
-        font.setPixelSize(guide_px)
+        font = theme_font(guide_px)
         # the time in its first line is large: the time into the phase is what the next decision is made by
-        self.guide_time_px = int(t * 0.8)
-        big = QFont(font)
-        big.setPixelSize(self.guide_time_px)
+        self.guide_time_px = int(t * 0.95)
+        big = theme_font(self.guide_time_px, True, True)
         self.guide.floor = (caption_h + QFontMetrics(big).lineSpacing() + (GUIDE_LINES - 1) * QFontMetrics(font).lineSpacing()
             + 2 * int(mm) + 4)
         self.guide.setMinimumHeight(self.guide.floor)
         # what is to do, under the guide: one move a row, each by its one name (show_actions). Flat: it shows, it is
         # not pressed. Its words are the app's own names and escaped text of the plan, laid out as a table
-        queue_px = int(t * 0.4)
+        self.queue_px = int(t * 0.42)
         self.queue = TapLabel() # takes a tap: what is asked for now is dismissed
         self.queue.on_tap = self.dismiss_alerts
         self.queue.setObjectName('assist_queue')
@@ -537,12 +511,8 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.queue.setWordWrap(True) # the table takes the label's width, so that 'when' is at its right edge
         self.queue.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.queue.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.queue.setStyleSheet(f'QLabel#assist_queue {{ font-size: {queue_px}px; padding: 0px {int(mm)}px; }}')
-        queue_font = QFont(self.queue.font())
-        queue_font.setPixelSize(queue_px)
-        queue_font.setBold(True)
-        self.queue.setFixedHeight(ACTION_ROWS * QFontMetrics(queue_font).lineSpacing() + 4)
-        self.queue_hint_px = int(t * 0.26)
+        self.queue.setFixedHeight(ACTION_ROWS * QFontMetrics(theme_font(self.queue_px, True)).lineSpacing() + 4)
+        self.queue_hint_px = int(t * 0.28)
         self.queue_text = ''
         self.actions_said = '' # the list in plain words, for the agent
         # AUTO: off until tapped, lit while armed, and one tap to stop (placed by the touch panel over fan and drum)
@@ -555,15 +525,11 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.time_left_caption = QLabel('', self.time_left_label)
         self.time_left_caption.setObjectName('assist_time_left_caption')
         self.time_left_caption.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.time_left_caption.setStyleSheet(f'QLabel#assist_time_left_caption {{ font-size: {int(round(2.1 * mm))}px; font-weight: normal;'
-            ' color: rgba(200,200,200,1); }')
         self.time_left_placed:tuple[str, int] = ('', 0) # the caption and the width it was placed for
         self.time_left_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.time_left_label.setToolTip('Time left to the DROP this roast is aimed at (the plan, else the background roast). '
             'Past it, how far past.')
-        left_font = QFont(self.time_left_label.font())
-        left_font.setPixelSize(int(round(4.5 * mm)))
-        left_font.setBold(True)
+        left_font = theme_font(5.6 * mm, True, True)
         self.time_left_label.setFont(left_font)
         self.time_left_label.setFixedWidth(QFontMetrics(left_font).horizontalAdvance('(−88:88)') + int(round(2 * mm))) # nothing moves
         self.time_left_over:bool|None = None
@@ -573,11 +539,6 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.auto_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.auto_button.setToolTip(AUTO_TIP)
         self.auto_button.clicked.connect(self.toggle_auto)
-        self.auto_button.setStyleSheet(f'QPushButton#assist_auto {{ min-height: {h}px; max-height: {h}px; font-size: {int(h * 0.27)}px;'
-            ' border-radius: 6px; padding: 0px; }' + raised('QPushButton#assist_auto')
-            + f' QPushButton#assist_auto:checked {{ background: {ATTENTION}; color: white; font-weight: bold; }}'
-            # a change is announced: white, so that 'about to act' does not look like 'armed'
-            ' QPushButton#assist_auto[announcing="true"]:checked { background: white; color: black; }')
         self.auto_text = ''
         self.auto_stopped_at = 0.0 # when a tap last stopped AUTO (time.monotonic())
         self.auto_fresh = False # armed since the last look at what is due
@@ -596,12 +557,6 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.second_button.setToolTip('Mark second crack')
         self.second_button.setEnabled(False)
         self.second_button.clicked.connect(self.mark_second)
-        self.second_button.setStyleSheet(f"""
-            QPushButton#assist_second {{ min-height: {int(h * 0.8)}px; max-height: {int(h * 0.8)}px; font-size: {int(h * 0.26)}px; font-weight: bold;
-                border-radius: 6px; color: white; background: #6e3b1f; }}
-            """ + raised('QPushButton#assist_second') + """
-            QPushButton#assist_second:disabled { color: rgba(220,220,220,0.6); background: rgba(128,128,128,0.18);
-                border: 1px solid rgba(128,128,128,0.3); }""")
         # Undo, always in the same place beside 2ND CRACK: takes back the last mark made (a slip on DROP, a CHARGE
         # marked for a door opened). It has to be held, and says which mark it takes back
         self.undo_button = HoldButton('Undo')
@@ -611,28 +566,11 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.undo_button.needs_hold = lambda: True
         self.undo_button.acted.connect(self.undo_mark)
         self.undo_button.let_go.connect(lambda: self.aw.sendmessage('Hold Undo to take the mark back'))
-        self.undo_button.setStyleSheet(f"""
-            QPushButton#assist_undo {{ min-height: {int(h * 0.8)}px; max-height: {int(h * 0.8)}px; font-size: {int(h * 0.21)}px; font-weight: bold;
-                border-radius: 6px; }}
-            """ + raised('QPushButton#assist_undo') + """
-            QPushButton#assist_undo:disabled { color: rgba(220,220,220,0.45); background: rgba(128,128,128,0.12);
-                border: 1px solid rgba(128,128,128,0.25); }""")
         self.drop_restore:dict[str, tuple[int, int]] = {} # what the fan and the drum were before a tap on DROP set them, and what it set
         self.step_button = QPushButton()
         self.step_button.setObjectName('assist_step')
         self.step_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.step_button.clicked.connect(self.mark_next)
-        self.step_button.setStyleSheet(f"""
-            QPushButton#assist_step {{ min-height: {int(h * 1.5)}px; max-height: {int(h * 1.5)}px; font-size: {int(h * 0.38)}px; font-weight: bold;
-                border-radius: 6px; color: white; }}
-            """ + raised('QPushButton#assist_step') + """
-            QPushButton#assist_step:disabled { color: rgba(220,220,220,0.85); background: rgba(128,128,128,0.25);
-                border: 1px solid rgba(128,128,128,0.35); }
-            """ + f' QPushButton#assist_step[cue="now"] {{ border: 5px solid white; min-height: {int(h * 1.5) - 8}px;'
-            f' max-height: {int(h * 1.5) - 8}px; }}'
-            + ''.join(f' QPushButton#assist_step[mark="{label}"] {{ background: {color}; }}'
-                f' QPushButton#assist_step[mark="{label}"]:pressed {{ background: rgba(255,255,255,0.35); }}'
-                for _, label, _, _, color in MARK_STEPS))
         self.update_step_button()
 
         # heating elements: a row of the panel (placed by the touch panel), each button shows how long its element has
@@ -640,14 +578,6 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.element_buttons:list[QPushButton] = []
         self.elements_bar = QFrame()
         self.elements_bar.setObjectName('assist_elements_bar')
-        self.elements_bar.setStyleSheet(f"""
-            QLabel {{ font-size: {int(h * 0.3)}px; font-weight: bold; }}
-            QPushButton {{ min-height: {h}px; max-height: {h}px; font-size: {int(h * 0.28)}px; border-radius: 6px; }}
-            """ + raised() + f"""
-            QPushButton:checked {{ background: rgba(224,90,60,0.9); color: white; }}
-            QPushButton[cue="next"] {{ border: 2px dashed {GUIDE_ACCENT}; min-height: {h - 2}px; max-height: {h - 2}px; }}
-            QPushButton[cue="now"] {{ border: 4px solid white; min-height: {h - 6}px; max-height: {h - 6}px; }}
-            """)
         elements_row = QHBoxLayout(self.elements_bar)
         elements_row.setContentsMargins(0, 0, 0, 0)
         elements_row.setSpacing(int(round(1.5 * mm)))
@@ -706,26 +636,67 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
 
         self.box = QFrame()
         self.box.setObjectName('assist_box')
-        self.box.setStyleSheet(f"""
-            QPushButton {{ min-height: {h}px; font-size: {int(h * 0.34)}px; border-radius: 6px; }}
-            """ + raised() + f"""
-            QPushButton#assist_charge, QPushButton#assist_drop, QPushButton#assist_tasting, QPushButton#assist_agent {{
-                font-size: {int(h * 0.25)}px; padding: 0px; }}
-            QPushButton#assist_charge {{ background: {MARK_STEPS[0][4]}; color: white; font-weight: bold; font-size: {int(h * 0.22)}px; }}
-            QPushButton#assist_drop {{ background: {MARK_STEPS[3][4]}; color: white; font-weight: bold; font-size: {int(h * 0.22)}px; }}
-            QPushButton#assist_charge:disabled, QPushButton#assist_drop:disabled {{ color: rgba(220,220,220,0.4); background: rgba(128,128,128,0.12);
-                border: 1px solid rgba(128,128,128,0.25); }}
-            QLabel[objectName$="_caption"] {{ font-size: {int(t * 0.24)}px; color: rgba(160,160,160,1); }}
-            QLabel[objectName$="_value"] {{ font-size: {int(t * 0.40)}px; font-weight: bold; }}
-            QLabel[objectName$="_opens"] {{ font-size: {int(t * 0.30)}px; color: rgba(170,170,170,1); }}
-            QPushButton#assist_setup, QPushButton#assist_weight_in, QPushButton#assist_weigh {{ border-width: 2px; }}
-            QPushButton[attention="true"] {{ border: 2px solid {ATTENTION}; }}
-            QPushButton[attention="true"] QLabel[objectName$="_value"] {{ color: {ATTENTION}; }}
-            """)
         layout = QVBoxLayout(self.box)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(int(round(1.5 * mm)))
         layout.addLayout(actions)
+        self.apply_styles()
+
+    # the look of all of it (artisanlib/touch_theme.py): also called again when the window turns from dark to light
+    def apply_styles(self) -> None:
+        mm, h, t = self.mm, int(round(BUTTON_MM * self.mm)), self.text_px
+        pad = int(round(2 * mm))
+        now = f'border: 4px solid {T.ink};' # the frame of what is to be pressed now
+        self.guide.setStyleSheet(f'QLabel#assist_guide {{ font-size: {int(t * 0.38)}px; color: {T.ink}; padding: {pad}px; padding-top: {self.caption_h + int(mm)}px;'
+            f' padding-bottom: {int(mm)}px;'
+            f' border: 1px solid {T.line}; border-radius: {CARD_RADIUS}px; background: {T.surface}; }}'
+            f' QLabel#assist_guide[flash="true"] {{ background: {T.attention_fill}; border-color: {T.attention_fill}; color: {T.on_attention}; }}'
+            f' QLabel#assist_guide_caption {{ font-size: {self.caption_px}px; font-weight: bold; color: {T.accent}; padding: 0px;'
+            ' border: none; background: transparent; }'
+            f' QLabel#assist_guide_opens {{ font-size: {int(t * 0.30)}px; color: {T.muted}; padding: 0px; border: none; background: transparent; }}'
+            f' QLabel#assist_guide[flash="true"] QLabel {{ color: {T.on_attention}; }}')
+        self.queue.setStyleSheet(f'QLabel#assist_queue {{ font-size: {self.queue_px}px; color: {T.ink}; background: transparent; padding: 0px {pad}px; }}')
+        self.time_left_caption.setStyleSheet(f"QLabel#assist_time_left_caption {{ font-family: '{SANS}'; font-size: {int(round(2.3 * mm))}px;"
+            f' font-weight: normal; color: {T.muted}; background: transparent; }}')
+        self.time_left_over = None # its colour is set with the next refresh
+        self.auto_button.setStyleSheet(raised('QPushButton#assist_auto')
+            + filled('QPushButton#assist_auto:checked', T.attention_fill)
+            # a change is announced: white, so that 'about to act' does not look like 'armed'
+            + ' QPushButton#assist_auto[announcing="true"]:checked { background: #ffffff; color: #1b1206; border-color: #ffffff; }'
+            + f' QPushButton#assist_auto {{ min-height: {h}px; max-height: {h}px; font-size: {int(h * 0.29)}px; padding: 0px; }}'
+            ' QPushButton#assist_auto:checked { font-weight: bold; }')
+        self.second_button.setStyleSheet(filled('QPushButton#assist_second', SECOND_COLOR) + resting('QPushButton#assist_second:disabled')
+            + f' QPushButton#assist_second {{ min-height: {int(h * 0.8)}px; max-height: {int(h * 0.8)}px; font-size: {int(h * 0.32)}px;'
+            f" font-family: '{CONDENSED}'; font-weight: bold; border-radius: {RADIUS}px; }}")
+        self.undo_button.setStyleSheet(raised('QPushButton#assist_undo') + resting('QPushButton#assist_undo:disabled')
+            + f' QPushButton#assist_undo {{ min-height: {int(h * 0.8)}px; max-height: {int(h * 0.8)}px; font-size: {int(h * 0.25)}px;'
+            f" font-family: '{CONDENSED}'; font-weight: bold; }}")
+        tall = int(h * 1.5)
+        self.step_button.setStyleSheet(raised('QPushButton#assist_step') + resting('QPushButton#assist_step:disabled')
+            + ''.join(filled(f'QPushButton#assist_step[mark="{label}"]', color) for _, label, _, _, color in MARK_STEPS)
+            + f' QPushButton#assist_step {{ min-height: {tall}px; max-height: {tall}px; font-size: {int(h * 0.46)}px;'
+            f" font-family: '{CONDENSED}'; font-weight: bold; }}"
+            f' QPushButton#assist_step[mark="CHARGE"] {{ font-size: {int(h * 0.40)}px; }}' # its second line is the longest
+            f' QPushButton#assist_step[cue="now"] {{ {now} min-height: {tall - 6}px; max-height: {tall - 6}px; }}')
+        self.elements_bar.setStyleSheet(raised() + filled('QPushButton:checked', T.heat)
+            + f" QPushButton {{ min-height: {h}px; max-height: {h}px; font-size: {int(h * 0.32)}px; font-family: '{CONDENSED}'; font-weight: bold; }}"
+            f' QPushButton[cue="next"] {{ border: 2px dashed {T.accent}; min-height: {h - 2}px; max-height: {h - 2}px; }}'
+            f' QPushButton[cue="now"] {{ {now} min-height: {h - 6}px; max-height: {h - 6}px; }}'
+            ' QFrame#assist_elements_bar { background: transparent; }')
+        self.box.setStyleSheet(raised()
+            + filled('QPushButton#assist_charge', MARK_STEPS[0][4]) + filled('QPushButton#assist_drop', MARK_STEPS[3][4])
+            + resting('QPushButton#assist_charge:disabled') + resting('QPushButton#assist_drop:disabled')
+            + f' QPushButton {{ min-height: {h}px; border-radius: {RADIUS}px; }}'
+            ' QPushButton#assist_charge, QPushButton#assist_drop, QPushButton#assist_tasting, QPushButton#assist_agent {'
+            f" font-family: '{CONDENSED}'; font-weight: bold; font-size: {int(h * 0.30)}px; padding: 0px; }}"
+            f' QPushButton#assist_charge, QPushButton#assist_drop {{ font-size: {int(h * 0.265)}px; }}'
+            ' QFrame#assist_box, QLabel { background: transparent; }'
+            f' QLabel[objectName$="_caption"] {{ font-size: {int(t * 0.27)}px; color: {T.muted}; }}'
+            f" QLabel[objectName$=\"_value\"] {{ font-size: {int(t * 0.50)}px; font-family: '{CONDENSED}'; font-weight: bold; color: {T.ink}; }}"
+            f' QLabel[objectName$="_opens"] {{ font-size: {int(t * 0.30)}px; color: {T.muted}; }}'
+            f' QPushButton#assist_setup, QPushButton#assist_weight_in, QPushButton#assist_weigh {{ min-height: {h - 2}px; border-width: 2px; }}'
+            f' QPushButton[attention="true"] {{ border: 2px solid {T.attention}; }}'
+            f' QPushButton[attention="true"] QLabel[objectName$="_value"] {{ color: {T.attention}; }}')
 
     # ---- elements
 
@@ -1041,13 +1012,13 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         path = str(getattr(aw, 'curFile', '') or '')
         large = f'font-size:{int(self.guide_time_px * 0.6)}px'
         if not path or aw.qmc.safesaveflag:
-            return f'<span style="color:{ATTENTION};{large}"><b>NOT SAVED YET</b></span><br>File › Save'
+            return f'<span style="color:{T.attention};{large}"><b>NOT SAVED YET</b></span><br>File › Save'
         folder = os.path.dirname(path)
         try:
             where = 'the roast folder' if os.path.normcase(os.path.normpath(folder)) == os.path.normcase(os.path.normpath(self.history.folder)) else folder
         except Exception: # pylint: disable=broad-except
             where = folder
-        text = (f'<span style="color:#3fb950;{large}"><b>✓ SAVED</b></span><br><b>{html.escape(os.path.splitext(os.path.basename(path))[0])}</b>'
+        text = (f'<span style="color:{T.good};{large}"><b>✓ SAVED</b></span><br><b>{html.escape(os.path.splitext(os.path.basename(path))[0])}</b>'
             f'<br>in {html.escape(where)}')
         try:
             from artisanlib import roast_archive # pylint: disable=import-outside-toplevel
@@ -1057,9 +1028,9 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 if archive.pending or archive.lock.locked() or archive.timer.isActive():
                     text += ' · archiving…'
                 elif result.endswith('pushed') and 'not pushed' not in result:
-                    text += ' · <span style="color:#3fb950"><b>✓ archived</b></span>'
+                    text += f' · <span style="color:{T.good}"><b>✓ archived</b></span>'
                 elif result:
-                    text += f' · <span style="color:{ATTENTION}">archive: {html.escape(result[:60])}</span>'
+                    text += f' · <span style="color:{T.attention}">archive: {html.escape(result[:60])}</span>'
         except Exception as e: # pylint: disable=broad-except
             _log.debug(e)
         return text
@@ -1084,7 +1055,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 # the limit as the BT to watch for, which it only is while BT alone makes the estimate
                 bt_only = qmc.roastLevelETweight == 0 and qmc.roastLevelXweight == 0
                 at = f' at {qmc.roastLevelLimits[i] - qmc.roastLevelOffset:.0f} °{qmc.mode}' if bt_only else ''
-                style = f'color:{ATTENTION}' if s <= ROAST_LEVEL_ETA_WARN else ''
+                style = f'color:{T.attention}' if s <= ROAST_LEVEL_ETA_WARN else ''
                 return f'{aw.roastLevelName(i)}{at} in <span style="{style}"><b>~{mmss(s)}</b></span>'
             if target is not None and nxt is not None and (level is None or level < target):
                 to_target = ahead(target, aw.roastLevelSeconds(target))
@@ -1093,9 +1064,9 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 return f'{now} → {to_target}' if now else f'Target {to_target}'
             if target is not None and level == target and qmc.timeindex[6] <= 0:
                 after = ahead(nxt, secs) if nxt is not None else ''
-                return f'<span style="color:#3fb950"><b>{aw.roastLevelName(level)}: DROP</b></span>' + (f' · {after}' if after else '')
+                return f'<span style="color:{T.good}"><b>{aw.roastLevelName(level)}: DROP</b></span>' + (f' · {after}' if after else '')
             if target is not None and level is not None and level > target:
-                return f'<span style="color:{ATTENTION}">{now}: past the target {aw.roastLevelName(target)}</span>'
+                return f'<span style="color:{T.attention}">{now}: past the target {aw.roastLevelName(target)}</span>'
             return ' · '.join(p for p in (now, ahead(nxt, secs) if nxt is not None else '') if p)
         except Exception as e: # pylint: disable=broad-except
             _log.exception(e)
@@ -1147,7 +1118,8 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             + (f'<br>To do: {html.escape(self.actions_said)}' if self.actions_said else ''))
         # the first time of the first line (the time into the phase, the drop time after the roast) is shown large
         first, rest = (marked.split('<br>', 1) + [''])[:2] if '<br>' in marked else (marked, '')
-        first = re.sub(r'(\d+:\d\d)', rf'<span style="font-size:{self.guide_time_px}px"><b>\1</b></span>', first, count=1)
+        large = f'font-family:{CONDENSED}; font-size:{self.guide_time_px}px'
+        first = re.sub(r'(\d+:\d\d)', rf'<span style="{large}"><b>\1</b></span>', first, count=1)
         text = self.fit_guide(first + ('<br>' + rest if rest else ''))
         caption = 'GUIDE' + (f' · {self.guide_basis}' if self.guide_basis else '')
         if self.guide_caption.text() != caption:
@@ -1155,12 +1127,12 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 max(self.guide.width() - 2 * self.guide_caption.x(), 40)))
             self.guide_caption.adjustSize()
         self.show_time_left()
-        if flash: # on the orange of the blink, orange text (the countdown itself) would vanish: it goes white
-            text = text.replace(f'color:{ATTENTION}', 'color:#ffffff')
+        if flash: # on the amber of the blink, coloured text (the countdown itself) would vanish: it goes dark
+            text = re.sub('color:#[0-9a-fA-F]{6}', f'color:{T.on_attention}', text)
         self.guide.setText(text)
         if bool(self.guide.property('flash')) != flash:
             self.guide.setProperty('flash', flash)
-            for w in (self.guide, self.guide_caption):
+            for w in (self.guide, self.guide_caption, self.guide.opens):
                 style = w.style()
                 if style is not None:
                     style.unpolish(w)
@@ -1189,7 +1161,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             self.time_left_caption.move(max(0, self.time_left_label.width() - self.time_left_caption.width() - 4), 0)
         if over != self.time_left_over:
             self.time_left_over = over
-            self.time_left_label.setStyleSheet(f'QLabel#assist_time_left {{ color: {ATTENTION if over else "rgba(200,200,200,1)"}; }}')
+            self.time_left_label.setStyleSheet(f'QLabel#assist_time_left {{ color: {T.attention if over else T.muted}; }}')
 
     # A sound of one of the kinds of SOUNDS, played beside the app's work (the tones block for their length)
     def sound(self, kind:str) -> None:
@@ -1548,21 +1520,21 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             when = 'NOW' if due else (f'~{mmss(eta)}' if eta is not None and eta <= ACTION_ETA_SHOWN else when_tag(action['at']))
             names = action_tags(action)
             said.append(f"{' + '.join(names)} ({when})")
-            color = ATTENTION if due else ('' if n == 0 else ACTION_LATER)
-            when_color = ATTENTION if due or (eta is not None and eta <= 30) else color
+            color = T.attention if due else ('' if n == 0 else T.faint)
+            when_color = T.attention if due or (eta is not None and eta <= 30) else color
             for name in names:
                 control = name.split(' ')[0].lower()
                 auto = (self.auto_armed and control in self.sections and control in action.get('sets', {})
                     and self.auto_may_set(control, int(action['sets'][control])))
-                bullet = f'<span style="color:{GUIDE_ACCENT}"><b>A</b></span>' if auto else '●'
+                bullet = f'<span style="color:{T.accent}"><b>A</b></span>' if auto else '●'
                 rows.append(f'<tr><td width="9%"{colored(color)}>{bullet}</td><td width="59%"{colored(color)}><b>{html.escape(name)}</b></td>'
                     f'<td width="32%" align="right"{colored(when_color)}><b>{html.escape(when)}</b></td></tr>')
         room = ACTION_ROWS - (1 if self.alert_level >= 0 else 0) # the last row says how to make an alert stop
         if len(rows) > room:
             more = len(rows) - (room - 1)
-            rows = [*rows[:room - 1], f'<tr><td></td><td colspan="2" style="color:{ACTION_LATER}">+ {more} more</td></tr>']
+            rows = [*rows[:room - 1], f'<tr><td></td><td colspan="2" style="color:{T.faint}">+ {more} more</td></tr>']
         if self.alert_level >= 0: # something is asked for: how to make it stop
-            rows.append(f'<tr><td colspan="3" style="font-size:{self.queue_hint_px}px;color:{ATTENTION}">asked until done · tap this list to dismiss'
+            rows.append(f'<tr><td colspan="3" style="font-size:{self.queue_hint_px}px;color:{T.attention}">asked until done · tap this list to dismiss'
                 + ('!' * self.alert_level) + '</td></tr>')
         text = f'<table width="100%" cellspacing="0" cellpadding="0">{"".join(rows)}</table>' if rows else ''
         self.actions_said = '; '.join(said)
@@ -1694,15 +1666,15 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         plan_note = f'<br>Plan: {html.escape(plan_summary(plan))}' if plan and plan_summary(plan) else ''
         # bean and weights are on the tiles below; the guide only says what is missing
         missing = [what for what, ok in (('bean', bool(bean)), ('green weight', w > 0)) if not ok]
-        setup = f' · <span style="color:{ATTENTION}">set the {" and ".join(missing)}: tap BEAN</span>' if missing else ''
+        setup = f' · <span style="color:{T.attention}">set the {" and ".join(missing)}: tap BEAN</span>' if missing else ''
         bg_note = ''
         if bg is None:
-            bg_note = plan_note or f'<br><span style="color:{ATTENTION}">No matching background: tap BEAN.</span>'
+            bg_note = plan_note or f'<br><span style="color:{T.attention}">No matching background: tap BEAN.</span>'
         elif plan and not same_bean and str(plan.get('reference', '')).lower() == str(bg['name']).lower():
             bg_note = plan_note # the roast the plan says to roast against, though of another bean
         elif not same_bean or (w > 0 and bg['weight_in_g'] and abs(bg['weight_in_g'] - w) > 0.1 * w):
             other = html.escape(str(bg['bean'])) if not same_bean else f'{int(bg["weight_in_g"] or 0)} g'
-            bg_note = f'<br><span style="color:{ATTENTION}">Background {bg_name} is {other}: tap BEAN.</span>'
+            bg_note = f'<br><span style="color:{T.attention}">Background {bg_name} is {other}: tap BEAN.</span>'
         else:
             bg_note = plan_note
 
@@ -1727,7 +1699,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             # the roaster is charged with all three elements on: one shown off is a slip of the finger, or of the switch
             off = [name for (_, name), on in zip(ELEMENTS, self.elements, strict=True) if not on]
             if off:
-                setup += (f'<br><span style="color:{ATTENTION}"><b>{" and ".join(off)} element{"s" if len(off) > 1 else ""} off</b>: '
+                setup += (f'<br><span style="color:{T.attention}"><b>{" and ".join(off)} element{"s" if len(off) > 1 else ""} off</b>: '
                     'all three are on to charge. Switch on, then tap the button.</span>')
             if et is None:
                 return f'<b>Preheat</b>{setup}'
@@ -1740,7 +1712,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             rate, secs = time_to([at for at, _ in self.preheat_readings], [v for _, v in self.preheat_readings], charge_et)
             head = '<b>Preheat</b>'
             if ready:
-                status = f'<span style="color:#3fb950"><b>Ready to charge</b></span> (ET {et:.0f} ≥ {charge_et:.0f})'
+                status = f'<span style="color:{T.good}"><b>Ready to charge</b></span> (ET {et:.0f} ≥ {charge_et:.0f})'
                 if not self.ready_sounded: # heard once, and the guide blinks: charging is done by hand
                     self.ready_sounded = True
                     self.action_flash_until = time.monotonic() + 8
@@ -1755,7 +1727,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                         f'rising {rate:.{0 if rate >= 10 else 1}f} °C/min')
                 else:
                     status = (f'Charge at ET {charge_et:.0f} · now <b>{et:.0f}</b> ({charge_et - et:.0f} to go)'
-                        + (f' · <span style="color:{ATTENTION}">not rising</span>' if rate is not None else ''))
+                        + (f' · <span style="color:{T.attention}">not rising</span>' if rate is not None else ''))
             ce = med.get('charge_et')
             hint = f'<br>{int(w)} g roasts charged at ET {ce:.0f} (median)' if ce and w > 0 and not plan_note else ''
             return f'{head}{setup}<br>{status}{hint}{bg_note}'
@@ -1775,7 +1747,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         def left(seconds:float|None) -> str:
             if seconds is None:
                 return ''
-            return f' {time_left(seconds)}' if seconds >= 0 else f' <span style="color:{ATTENTION}">{time_left(seconds)}</span>'
+            return f' {time_left(seconds)}' if seconds >= 0 else f' <span style="color:{T.attention}">{time_left(seconds)}</span>'
         # the rate of rise and the roast time are not repeated here: they are on the ΔBT reading and the timer
         if drop is not None:
             dev = drop - fcs if fcs is not None else None
@@ -1783,7 +1755,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             if et is not None and et >= self.safe_et:
                 cool = f'<br>Cool-down: ET <b>{et:.0f}</b> → {self.safe_et:.0f}, then OFF'
             elif et is not None:
-                cool = f'<br><span style="color:#3fb950"><b>ET {et:.0f}: the roaster can go OFF</b></span>'
+                cool = f'<br><span style="color:{T.good}"><b>ET {et:.0f}: the roaster can go OFF</b></span>'
                 if not self.cooldown_announced:
                     self.cooldown_announced = True
                     self.aw.sendmessage(f'ET below {self.safe_et:.0f} °C: the roaster can be switched off')
@@ -1796,7 +1768,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             dtr = 100 * dev / t if t > 0 else 0
             dtr_min, dtr_max = (plan['dtr_min'], plan['dtr_max']) if 'dtr_min' in plan else (self.dtr_min, self.dtr_max)
             lo, hi = fcs / (1 - dtr_min / 100), fcs / (1 - dtr_max / 100)
-            color = '#3fb950' if dtr_min <= dtr <= dtr_max else ('#d9822b' if dtr > dtr_max else '')
+            color = T.good if dtr_min <= dtr <= dtr_max else (T.attention if dtr > dtr_max else '')
             dtr_txt = f'<span style="color:{color}"><b>{dtr:.0f} %</b></span>' if color else f'<b>{dtr:.0f} %</b>'
             refdev, dev_from = target('dev_time')
             level = self.roast_level_text()
@@ -1810,7 +1782,7 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             eta = ''
             if bt is not None and ror is not None and ror > 0.5 and fc_bt > bt:
                 secs = (fc_bt - bt) / ror * 60
-                style = 'color:#d9822b' if secs <= 60 else ''
+                style = f'color:{T.attention}' if secs <= 60 else ''
                 eta = f'<br>First crack ~{fc_bt:.0f} °C in <span style="{style}"><b>~{mmss(secs)}</b></span>'
             if not eta: # first crack not marked though BT is past it: the roast level takes the line
                 level = self.roast_level_text()
@@ -1895,12 +1867,7 @@ def weight_presets(roasts:list[dict[str, Any]], count:int = 4) -> list[int]:
 
 
 def touch_style(mm:float) -> str:
-    h = int(round(9 * mm))
-    return (f'QPushButton {{ min-height: {h}px; min-width: {int(h * 1.2)}px; font-size: {int(h * 0.36)}px; border-radius: 6px; }}'
-        + raised() +
-        f' QLineEdit, QComboBox {{ min-height: {h}px; font-size: {int(h * 0.4)}px; }}'
-        f' QLabel {{ font-size: {int(h * 0.32)}px; }} QListWidget {{ font-size: {int(h * 0.32)}px; }}'
-        f' QListWidget::item {{ min-height: {h}px; }}')
+    return dialog_style(int(round(9 * mm)))
 
 
 class RoastSetupDialog(QDialog):
@@ -1911,7 +1878,7 @@ class RoastSetupDialog(QDialog):
         self.aw = aw
         self.assist = assist
         self.setWindowTitle(QApplication.translate('Form Caption', 'Roast setup'))
-        self.setStyleSheet(touch_style(mm) + ' QPushButton:checked { background: #2f6fb0; color: white; border: 1px solid #2f6fb0; }')
+        self.setStyleSheet(touch_style(mm))
         qmc = aw.qmc
         # Artisan's placeholder title ('Roaster Scope') is not a name: roast #161 was saved under it. Left empty, the
         # roast is named after the bean
@@ -1999,6 +1966,7 @@ class RoastSetupDialog(QDialog):
         buttons.addWidget(cancel)
         buttons.addWidget(apply)
         layout = QVBoxLayout(self)
+        dialog_room(layout, mm)
         for label, w2 in (('Roast name', self.name), ('Bean (tap one, or type)', self.bean)):
             layout.addWidget(QLabel(label))
             layout.addWidget(w2)
@@ -2178,6 +2146,7 @@ class WeighOutDialog(QDialog):
         buttons.addWidget(cancel)
         buttons.addWidget(apply)
         layout = QVBoxLayout(self)
+        dialog_room(layout, mm)
         w_in = assist.weight_in_g()
         layout.addWidget(QLabel(f'Green weight: {w_in:.0f} g' if w_in else 'Green weight not set (Roast setup)'))
         layout.addWidget(QLabel('Scale reading (g), cooling container included'))
@@ -2224,10 +2193,10 @@ class WeighOutDialog(QDialog):
         if w_in > 0:
             loss = 100 * (w_in - out) / w_in
             ok = 8 <= loss <= 25
-            color = '#3fb950' if ok else '#e05a5a'
+            color = T.good if ok else T.bad
             text += f' · loss <span style="color:{color}"><b>{loss:.1f} %</b></span>'
             if not ok:
-                text += '<br><span style="color:#e05a5a">Outside 8–25 %: check the reading and the container weight.</span>'
+                text += f'<br><span style="color:{T.bad}">Outside 8–25 %: check the reading and the container weight.</span>'
         self.result_label.setText(text)
 
     def apply(self) -> None:

@@ -76,11 +76,11 @@ class AxisLabels:
         if ax is None or getattr(qmc, 'designerflag', False) or getattr(qmc, 'wheelflag', False):
             return
         try:
-            ink, paper = qmc.palette['text'], qmc.palette['background']
+            ink, paper = qmc.palette['ylabel'], qmc.palette['background'] # quiet: read once, then known
             unit = '°F' if qmc.mode == 'F' else '°C'
             box:dict[str, Any] = {'boxstyle': 'round,pad=0.25', 'facecolor': paper, 'edgecolor': 'none', 'alpha': 0.8}
             def write(x:float, y:float, text:str, **how:Any) -> None:
-                self.labels.append(ax.text(x, y, text, transform=ax.transAxes, fontsize='medium', fontweight='bold', color=ink,
+                self.labels.append(ax.text(x, y, text, transform=ax.transAxes, fontsize='small', color=ink,
                     zorder=LABEL_ZORDER, bbox=box, **how))
             write(0.004, 0.42, f'TEMPERATURE ({unit}) · BT, ET', rotation=90, ha='left', va='center')
             if qmc.delta_ax is not None and (qmc.DeltaBTflag or qmc.DeltaETflag):
@@ -97,7 +97,7 @@ class AxisLabels:
                 mark.set_in_layout(False)
                 last = n == len(ticks) - 1
                 self.labels.append(ax.text(0.032, y, f'{v} Hz · FAN, DRUM' if last else f'{v}', transform=trans, fontsize='small',
-                    fontweight='bold', color=ink, ha='left', va='center', zorder=LABEL_ZORDER, bbox=box))
+                    color=ink, ha='left', va='center', zorder=LABEL_ZORDER, bbox=box))
             for label in self.labels:
                 label.set_in_layout(False) # the graph keeps its room
         except Exception as e: # pylint: disable=broad-except

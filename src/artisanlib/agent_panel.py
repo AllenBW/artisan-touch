@@ -658,8 +658,9 @@ class AgentSettingsDialog(QDialog):
     def __init__(self, parent:QWidget, mm:float) -> None:
         super().__init__(parent)
         from artisanlib.roast_assist import touch_style
+        from artisanlib.touch_theme import dialog_room
         self.setWindowTitle('Agent settings')
-        self.setStyleSheet(touch_style(mm) + ' QPushButton:checked { background: #2f6fb0; color: white; border: 1px solid #2f6fb0; }')
+        self.setStyleSheet(touch_style(mm))
         config = load_config()
         self.provider = config.provider
         # address and model per kind of connection, as typed in this dialog: one kind's model means nothing to the other
@@ -708,6 +709,7 @@ class AgentSettingsDialog(QDialog):
         buttons.addWidget(cancel)
         buttons.addWidget(save)
         layout = QVBoxLayout(self)
+        dialog_room(layout, mm)
         layout.addLayout(provider_row)
         layout.addWidget(self.info)
         for label, field in (('Address', self.url), ('Model', self.model), ('API key', self.key)):
@@ -796,6 +798,7 @@ class AgentPanel(QDialog):
     def __init__(self, aw:'ApplicationWindow', assist:'RoastAssist|None', mm:float) -> None:
         super().__init__(aw, Qt.WindowType.Tool)
         from artisanlib.roast_assist import touch_style
+        from artisanlib.touch_theme import dialog_room
         self.aw = aw
         self.mm = mm
         self.setObjectName('agent_panel')
@@ -848,6 +851,7 @@ class AgentPanel(QDialog):
         row.addWidget(self.send_button)
 
         layout = QVBoxLayout(self)
+        dialog_room(layout, mm)
         layout.addLayout(top)
         layout.addWidget(self.view, 1)
         layout.addLayout(quick)
