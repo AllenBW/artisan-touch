@@ -437,13 +437,13 @@ def main() -> None:
 
 
 # The driver operates Artisan through Qt events, so a run on a locked screen passes every other check while the video
-# shows only the lock screen. Frames are compared small and in grey: Artisan's (dark) roast screen has almost no
-# near-black pixels, the lock screen and a black capture are almost all near-black, and the screen must change
+# shows only the lock screen. Frames are compared small and in grey: about half of Artisan's (dark) roast screen is
+# near-black, the lock screen and a black capture are almost all near-black, and the screen must change
 # between the first and last sample as the roast curve grows.
 FRAME_W, FRAME_H = 96, 54
 FRAME_SAMPLES = 8
 DARK_LEVEL = 24 # grey level below which a pixel counts as near-black
-BLANK_SHARE = 0.9 # a frame with more near-black pixels than this is blank (Artisan: under 1 %, lock screen: 99 %)
+BLANK_SHARE = 0.9 # a frame with more near-black pixels than this is blank (Artisan: about 55 %, lock screen: 99 %)
 MIN_CHANGE = 1.0 # mean grey difference first to last sample (a roast: 4-7, a still screen: under 0.1)
 
 
