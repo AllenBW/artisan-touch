@@ -38,13 +38,13 @@ if TYPE_CHECKING:
     from PyQt6.QtWidgets import QWidget, QTimeEdit, QCheckBox, QComboBox, QCompleter # pylint: disable=unused-import
     from artisanlib.main import ApplicationWindow # noqa: F401 # pylint: disable=unused-import
 
-from PyQt6.QtCore import (Qt, pyqtSignal, pyqtSlot, QLine, QEvent,
+from PyQt6.QtCore import (Qt, pyqtSignal, pyqtSlot, QLine, QPointF, QEvent,
     QByteArray, QPropertyAnimation, QEasingCurve, QLocale)
 from PyQt6.QtCore import pyqtProperty, QSize # Xtype: ignore[attr-defined]
 from PyQt6.QtWidgets import (QApplication, QSplitter, QSplitterHandle, QLabel, QComboBox, QLineEdit, QTextEdit, QPlainTextEdit, QDoubleSpinBox, QPushButton,
     QTableWidget, QTableWidgetItem, QSizePolicy, QLCDNumber, QGroupBox, QFrame, QSlider, QStyle, QStyleOptionSlider, QListView, QToolButton, QSpinBox,
     QTabWidget, QTabBar)
-from PyQt6.QtGui import QPen, QPainter, QFontMetrics, QColor, QCursor, QEnterEvent, QPaintEvent, QIcon
+from PyQt6.QtGui import QPen, QPainter, QFont, QFontMetrics, QFontMetricsF, QColor, QCursor, QEnterEvent, QPaintEvent, QIcon
 
 from artisanlib.util import stringtoseconds, createGradient,getStyleIconPath
 from artisanlib.styles import text_edit_style, artisan_minor_push_button_style
@@ -541,6 +541,65 @@ class MyQLCDNumber(QLCDNumber):
     left_clicked = pyqtSignal()
     right_clicked = pyqtSignal()
     double_clicked = pyqtSignal()
+
+    # fork: the number can be drawn in a typeface instead of seven segments (set_numerals), in the same colours
+    numerals:str = '' # the font family; empty: seven segments
+    numerals_plain = False # without the frame and the background
+    numerals_scale = 1.0
+    shown = ''
+
+    def set_numerals(self, family:str, plain:bool = False, scale:float = 1.0) -> None:
+        if (self.numerals, self.numerals_plain, self.numerals_scale) != (family, plain, scale):
+            self.numerals, self.numerals_plain, self.numerals_scale = family, plain, scale
+            self.update()
+
+    @override
+    def display(self, *args:Any) -> None:
+        value = args[0] if args else ''
+        self.shown = f'{value:g}' if isinstance(value, float) else str(value)
+        super().display(*args)
+        if self.numerals:
+            self.update()
+
+    @override
+    def paintEvent(self, a0:'QPaintEvent|None') -> None:
+        if not self.numerals:
+            super().paintEvent(a0)
+            return
+        painter = QPainter(self)
+        if not self.numerals_plain:
+            self.drawFrame(painter)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        text = self.shown.strip()
+        if text and not text.strip('-u. '): # no reading
+            text = '––'
+        text = text.replace('-', '−') # noqa: RUF001 # a minus as wide as a figure
+        whole, dot, decimals = text.partition('.')
+        font = QFont(self.numerals)
+        font.setBold(True)
+        small = QFont(font)
+        # as tall as the display is, less where the most it may have to show would not fit; the decimals smaller. The
+        # size goes by the digits it is set to have, not by the number: it is the same for 9.5 and 199.5
+        digits = max(self.digitCount() - (1 if dot else 0), len(whole) + len(decimals))
+        room = max(10.0, self.width() - 6.0)
+        font.setPixelSize(100)
+        figure = QFontMetricsF(font).horizontalAdvance('0') / 100
+        units = figure * ((digits - 1) + 0.62 + 0.45 if dot else digits)
+        px = max(6, int(min(0.98 * self.height() * self.numerals_scale, room / max(units, 0.1))))
+        font.setPixelSize(px)
+        small.setPixelSize(max(6, int(px * 0.62)))
+        metrics, small_metrics = QFontMetricsF(font), QFontMetricsF(small)
+        tail = f'.{decimals}' if dot else ''
+        x = self.width() - 3.0 - metrics.horizontalAdvance(whole) - small_metrics.horizontalAdvance(tail)
+        # numbers of different sizes beside each other stand on one line
+        y = (self.height() + 0.98 * self.height() * 0.70) / 2
+        painter.setFont(font)
+        painter.drawText(QPointF(x, y), whole)
+        if tail:
+            painter.setFont(small)
+            painter.drawText(QPointF(x + metrics.horizontalAdvance(whole), y), tail)
+        painter.end()
 
     @override
     def mousePressEvent(self, a0:'QMouseEvent|None') -> None:

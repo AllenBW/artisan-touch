@@ -49,14 +49,14 @@ _log: Final[logging.Logger] = logging.getLogger(__name__)
 
 ELEMENTS: Final[list[tuple[str, str]]] = [('L', 'Left'), ('C', 'Center'), ('R', 'Right')]
 ELEMENTS_EVENT_TYPE: Final[int] = 2 # the event type logged for the heating elements (Artisan's unused 'Damper')
-ON_COLOR: Final[str] = '#e05a3c'
+ON_COLOR: Final[str] = '#d9532f' # heat, as on the panel's element buttons (touch_theme)
 TRACK_COLOR: Final[str] = '#808080'
 LANE_TOP: Final[float] = 0.975 # top of the first lane while recording, in axes fractions
 LANE_HEIGHT: Final[float] = 0.018
 LANE_GAP: Final[float] = 0.007
 LANE_ZORDER: Final[float] = 1.5 # above the phase watermarks, below the curves and their labels
-BACKGROUND_COLOR: Final[str] = '#f6d3c9' # the background roast's on periods: the bars' colour, pale
-BACKGROUND_SHARE: Final[float] = 0.34 # of a lane's height, along its bottom
+BACKGROUND_COLOR: Final[str] = '#e6b29f' # the background roast's on periods: the bars' colour, pale
+BACKGROUND_SHARE: Final[float] = 0.26 # of a lane's height, along its bottom
 
 STATE: Final = re.compile(r'elements ([LCR](?:\+[LCR])*) on')
 
@@ -142,6 +142,7 @@ class ElementLanes:
     def __init__(self, qmc:'tgraphcanvas') -> None:
         self.qmc = qmc
         self.artists:list[Artist] = []
+        self.labels:list[Artist] = [] # the lanes' letters
         self.bars:list[Rectangle] = [] # one per on period
         self.open_bars:list[tuple[Rectangle, float]] = [] # (bar, start) of the elements still on while recording
         self.background_bars:list[Rectangle] = [] # one per on period of the background roast
@@ -193,7 +194,7 @@ class ElementLanes:
         return self.lane_top() - len(ELEMENTS) * LANE_HEIGHT - (len(ELEMENTS) - 1) * LANE_GAP
 
     def draw(self) -> None:
-        self.artists, self.bars, self.open_bars, self.background_bars = [], [], [], []
+        self.artists, self.labels, self.bars, self.open_bars, self.background_bars = [], [], [], [], []
         ax = self.qmc.ax
         if ax is None:
             return
@@ -208,8 +209,9 @@ class ElementLanes:
         for k, (short, _) in enumerate(ELEMENTS):
             y = top - LANE_HEIGHT - k * (LANE_HEIGHT + LANE_GAP)
             label = ax.text(0.003, y + LANE_HEIGHT / 2, short, transform=ax.transAxes, ha='left', va='center',
-                fontsize='x-small', fontweight='bold', color=ON_COLOR, zorder=30)
+                fontsize='x-small', fontweight='bold', color=self.qmc.palette['text'], zorder=30)
             self.artists.append(label)
+            self.labels.append(label)
             # the track: without it an element that is off would look the same as no lane at all
             track = Rectangle((0, y), 1, LANE_HEIGHT, transform=ax.transAxes, facecolor=TRACK_COLOR, edgecolor='none', alpha=0.13,
                 zorder=LANE_ZORDER - 0.1)
@@ -217,7 +219,7 @@ class ElementLanes:
             self.artists.append(track)
             for start, end in periods[k]:
                 bar = Rectangle((start, y), (end if end is not None else last) - start, LANE_HEIGHT, transform=trans,
-                    facecolor=ON_COLOR, edgecolor='none', alpha=0.75, zorder=LANE_ZORDER)
+                    facecolor=ON_COLOR, edgecolor='none', alpha=0.9, zorder=LANE_ZORDER)
                 if end is None and recording:
                     bar.set_animated(True) # grows on each live update, not cached in the background
                     self.open_bars.append((bar, start))
@@ -239,3 +241,5 @@ class ElementLanes:
         for bar, start in self.open_bars:
             bar.set_width(max(0.0, now - start))
             ax.draw_artist(bar)
+        for label in self.labels: # again, over the bars just drawn
+            ax.draw_artist(label)

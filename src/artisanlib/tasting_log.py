@@ -173,12 +173,13 @@ class TastingDialog(QDialog):
     def __init__(self, aw:'ApplicationWindow', assist:'RoastAssist', mm:float) -> None:
         super().__init__(aw)
         from artisanlib.roast_assist import touch_style
+        from artisanlib.touch_theme import dialog_room
         self.aw = aw
         self.assist = assist
         self.log = assist.tastings
         self.setWindowTitle(QApplication.translate('Form Caption', 'Tasting and grind log'))
         h = int(round(9 * mm))
-        self.setStyleSheet(touch_style(mm) + ' QPushButton:checked { background: rgba(224,90,60,0.9); color: white; }')
+        self.setStyleSheet(touch_style(mm))
         s = QSettings()
         last_method = str(s.value('RoastAssist/tastingMethod', 'Espresso', type=str))
         last_grinder = str(s.value('RoastAssist/tastingGrinder', '', type=str))
@@ -338,10 +339,12 @@ class TastingDialog(QDialog):
         scroll.setWidget(body)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         outer = QVBoxLayout(self)
+        dialog_room(outer, mm)
         outer.addWidget(scroll, 1)
         outer.addLayout(buttons)
         self.mm = mm
         self.body = body
+        self.scroll_area = scroll
         self.save_button = save
         self.resize(int(200 * mm), int(165 * mm))
 
@@ -363,8 +366,10 @@ class TastingDialog(QDialog):
             return
         available = screen.availableGeometry()
         frame = self.frameGeometry().height() - self.height()
-        wanted = self.body.sizeHint().height() + self.save_button.sizeHint().height() + int(8 * self.mm)
+        wanted = self.body.sizeHint().height() + self.save_button.sizeHint().height() + int(12 * self.mm)
         height = min(available.height() - frame, wanted)
+        if wanted <= height: # nothing to scroll: else the scroll bar of the first, lower size covers the right edge for a moment
+            self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.resize(self.width(), height)
         top = max(available.top(), min(self.frameGeometry().top(), available.bottom() - height - frame))
         self.move(self.frameGeometry().left(), top)

@@ -3,8 +3,8 @@
 # The stages of a roast on the graph, to be seen at a glance. Artisan marks DRY END, first crack and DROP with a short
 # line and a small text on the curve, which is easy to miss. This module adds, for each of those marks, a line over the
 # whole height of the graph and a flag at its top: a filled tab with the mark's name, its time after CHARGE and the bean
-# temperature, in the graph's text colour with the text in the background's (so it stands out on a dark and on a light
-# graph, and is not one of the curves' colours). While recording, a strip under the element lanes names the stages
+# temperature, in the colour of the stage that starts there, which is also the colour of the button that made it. Behind
+# each stage that is over the graph has a breath of that stage's colour. While recording, a strip under the element lanes names the stages
 # (DRYING, MAILLARD, DEVELOPMENT), each in a colour of its own, the one under way growing with the roast. After the
 # recording Artisan's own phases bar says the same, with its statistics.
 
@@ -33,6 +33,7 @@ from matplotlib.transforms import blended_transform_factory
 
 from artisanlib.bean_plans import mmss
 from artisanlib.element_lanes import LANE_GAP, LANE_ZORDER, ElementLanes
+from artisanlib.touch_theme import STAGE_COLORS, on_color
 
 if TYPE_CHECKING:
     from artisanlib.canvas import tgraphcanvas # pylint: disable=unused-import
@@ -40,7 +41,9 @@ if TYPE_CHECKING:
 _log: Final[logging.Logger] = logging.getLogger(__name__)
 
 MARK_NAMES: Final[tuple[tuple[int, str], ...]] = ((1, 'DRY END'), (2, 'FIRST CRACK'), (4, '2ND CRACK'), (6, 'DROP')) # index in timeindex, name
-STAGE_COLORS: Final[dict[str, str]] = {'DRYING': '#4f9d69', 'MAILLARD': '#c9a227', 'DEVELOPMENT': '#a4552a'}
+# a mark's flag has the colour of the stage it starts, as the button that makes it; the last one the graph's text colour
+FLAG_COLORS: Final[dict[str, str]] = {'DRY END': STAGE_COLORS['MAILLARD'], 'FIRST CRACK': STAGE_COLORS['DEVELOPMENT'], '2ND CRACK': '#7a4226'}
+TINT: Final[float] = 0.05 # how much of its stage's colour the graph has between two marks
 STRIP_HEIGHT: Final[float] = 0.024 # of the graph's height
 FLAG_SPACE: Final[float] = 0.068 # of the graph's width: two flags nearer than this do not fit side by side
 FLAG_ROW: Final[float] = 0.05 # of the graph's height: a flag that does not fit beside the one before goes this much lower
@@ -106,7 +109,7 @@ class StageMarks:
         self.artists:list[Artist] = []
         self.flags:list[Text] = [] # one per mark
         self.bars:list[tuple[str, Rectangle]] = [] # (stage, its part of the strip), while recording
-        self.open_bar:tuple[Rectangle, float]|None = None # the stage under way: (bar, start)
+        self.open_bar:tuple[Rectangle, float, Text]|None = None # the stage under way: (bar, start, its name)
         self.drawn:tuple[int, ...] = () # the marks as last drawn
         qmc.redraw_hooks.append(self.draw)
         qmc.live_hooks.append(self.draw_live)
@@ -137,6 +140,11 @@ class StageMarks:
         try:
             trans = blended_transform_factory(ax.transData, ax.transAxes)
             top = self.lanes.bottom() - LANE_GAP
+            for name, start, end in stages(qmc.timex, qmc.timeindex): # a breath of its colour behind each stage that is over
+                if end is not None:
+                    tint = ax.axvspan(start, end, facecolor=STAGE_COLORS[name], edgecolor='none', alpha=TINT, zorder=0.1)
+                    tint.set_in_layout(False)
+                    self.artists.append(tint)
             if qmc.flagstart: # the strip of the stages, right under the element lanes
                 y = top - STRIP_HEIGHT
                 last = qmc.timex[-1]
@@ -145,10 +153,11 @@ class StageMarks:
                         facecolor=STAGE_COLORS[name], edgecolor='none', alpha=0.9, zorder=LANE_ZORDER)
                     if end is None:
                         bar.set_animated(True) # grows on each live update, not cached in the background
-                        self.open_bar = (bar, start)
                     ax.add_patch(bar)
                     label = ax.text(start, y + STRIP_HEIGHT / 2, f' {name}', transform=trans, ha='left', va='center', fontsize='x-small',
-                        fontweight='bold', color='white', zorder=LANE_ZORDER + 0.2, clip_on=True)
+                        fontweight='bold', color=on_color(STAGE_COLORS[name]), zorder=LANE_ZORDER + 0.2, clip_on=True)
+                    if end is None:
+                        self.open_bar = (bar, start, label)
                     self.artists.extend((bar, label))
                     self.bars.append((name, bar))
                 top = y - LANE_GAP
@@ -157,10 +166,11 @@ class StageMarks:
             left, right = ax.get_xlim()
             rows = flag_rows([(x - left) / (right - left) if right > left else 0.0 for _, x, _, _ in made])
             for (name, x, seconds, temp), row in zip(made, rows, strict=True):
-                line = ax.axvline(x, color=ink, linewidth=1.8, alpha=0.7, zorder=LANE_ZORDER)
+                color = FLAG_COLORS.get(name, ink)
+                line = ax.axvline(x, color=color, linewidth=1.4, alpha=0.85, zorder=LANE_ZORDER)
                 flag = ax.text(x, top - row * FLAG_ROW, f'{name}\n{mmss(seconds)}' + (f' · {temp:.0f}°' if temp is not None else ''), transform=trans,
-                    ha='center', va='top', fontsize='small', fontweight='bold', color=paper, linespacing=1.15, zorder=FLAG_ZORDER,
-                    clip_on=True, bbox={'boxstyle': 'round,pad=0.35', 'facecolor': ink, 'edgecolor': 'none', 'alpha': 0.92})
+                    ha='center', va='top', fontsize='small', fontweight='bold', color=on_color(color), linespacing=1.15, zorder=FLAG_ZORDER,
+                    clip_on=True, bbox={'boxstyle': 'round,pad=0.35,rounding_size=0.3', 'facecolor': color, 'edgecolor': paper, 'linewidth': 1.0})
                 self.artists.extend((line, flag))
                 self.flags.append(flag)
         except Exception as e: # pylint: disable=broad-except
@@ -170,6 +180,7 @@ class StageMarks:
         ax = self.qmc.ax
         if ax is None or self.open_bar is None or not self.qmc.timex:
             return
-        bar, start = self.open_bar
+        bar, start, label = self.open_bar
         bar.set_width(max(0.0, self.qmc.timex[-1] - start))
         ax.draw_artist(bar)
+        ax.draw_artist(label) # again, over the bar just drawn

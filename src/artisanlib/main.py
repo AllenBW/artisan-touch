@@ -30,6 +30,7 @@ import time as libtime
 startup_time = libtime.process_time()
 
 from artisanlib import __version__, __revision__, __build__, __signature__
+from artisanlib import touch_theme
 
 import os
 import sys  # @UnusedImport
@@ -3498,7 +3499,7 @@ class ApplicationWindow(QMainWindow):
         # TP
         self.TPlabel: QLabel = QLabel()
         self.TPlabel.setText(self.label_fmt.format(QApplication.translate('Label', 'TP')))
-        self.TPlcd = QLCDNumber()
+        self.TPlcd = MyQLCDNumber()
         self.TPlcd.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.TPlcd.customContextMenuRequested.connect(self.PhaseslcdClicked)
         self.TPlcd.display('--:--')
@@ -3516,7 +3517,7 @@ class ApplicationWindow(QMainWindow):
         # DRY
         self.DRYlabel: QLabel = QLabel()
         self.DRYlabel.setText(self.label_fmt.format(QApplication.translate('Label', 'DRY')))
-        self.DRYlcd = QLCDNumber()
+        self.DRYlcd = MyQLCDNumber()
         self.DRYlcd.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.DRYlcd.customContextMenuRequested.connect(self.PhaseslcdClicked)
         self.DRYlcd.display('--:--')
@@ -3534,7 +3535,7 @@ class ApplicationWindow(QMainWindow):
         # FCs
         self.FCslabel: QLabel = QLabel()
         self.FCslabel.setText(self.label_fmt.format(QApplication.translate('Label', 'FCs')))
-        self.FCslcd = QLCDNumber()
+        self.FCslcd = MyQLCDNumber()
         self.FCslcd.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.FCslcd.customContextMenuRequested.connect(self.PhaseslcdClicked)
         self.FCslcd.display('--:--')
@@ -3543,7 +3544,7 @@ class ApplicationWindow(QMainWindow):
         # AUC LCD
         self.AUClabel: QLabel = QLabel()
         self.AUClabel.setText(self.label_fmt.format(QApplication.translate('Label', 'AUC')))
-        self.AUClcd = QLCDNumber()
+        self.AUClcd = MyQLCDNumber()
         self.AUClcd.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.AUClcd.customContextMenuRequested.connect(self.AUClcdClicked)
         self.AUClcd.display('--')
@@ -7808,6 +7809,8 @@ class ApplicationWindow(QMainWindow):
             rcParams['font.size'] = 12.0
             rcParams['font.family'] = ['Comic Sans MS','Humor Sans']
             self.mpl_fontproperties = FontProperties()
+        if touch_theme.T.active and self.qmc.graphfont == 0: # fork: the default font of the graph is the touch panel's
+            touch_theme.use_graph_font(self)
         if redraw:
             self.qmc.redraw(recomputeAllDeltas=False, forceRenewAxis=True, re_smooth_background=True)
         self.setUpdatesEnabled(True)
@@ -7931,7 +7934,7 @@ class ApplicationWindow(QMainWindow):
 
     def styleRoastLevelBadge(self) -> None:
         if self.roastLevelFlashOn:
-            style = 'QLabel { color: white; background-color: #d9822b; border-radius: 4px; padding: 0px 6px; }'
+            style = f'QLabel {{ color: {touch_theme.T.on_attention}; background-color: {touch_theme.T.attention_fill}; border-radius: 4px; padding: 0px 6px; }}'
         elif self.roastLevelShown is None:
             style = 'QLabel { color: ' + self.qmc.palette['messages'][:7] + '; }'
         else:
@@ -7995,7 +7998,7 @@ class ApplicationWindow(QMainWindow):
                 name = self.roastLevelName(nxt) if nxt < len(ROAST_LEVELS) else QApplication.translate('Label', 'Past')
                 countdown = f'&raquo;{name} {stringfromseconds(secs, False)}'
                 if secs <= ROAST_LEVEL_ETA_WARN:
-                    countdown = f'<span style="color: #d9822b;">{countdown}</span>'
+                    countdown = f'<span style="color: {touch_theme.T.attention};">{countdown}</span>'
                 self.roastLevelLabel.setText(f'<b>{countdown}</b>') # full size, unlike the other labels of the row: it is read while roasting
             else:
                 self.roastLevelLabel.setText(self.label_fmt.format(QApplication.translate('Label', 'Roast Level')))
@@ -8902,6 +8905,8 @@ class ApplicationWindow(QMainWindow):
     @staticmethod
     def setLabelColor(label:QLabel, c:str, enabled:bool = True) -> None:
         color = QColor(c[:7] if enabled else toDim(c[:7])) # we ignore the alpha information
+        if touch_theme.T.active and not enabled: # fork: no curve on the graph, no colour
+            color = QColor(touch_theme.T.muted)
         label.setStyleSheet(f'QLabel {{ color: {color.name()}; }}')
 
     #adds to serial log

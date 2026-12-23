@@ -34,14 +34,18 @@ import logging
 from typing import override, Final, Any, TYPE_CHECKING
 
 from PyQt6.QtCore import Qt, QObject, QEvent, QTimer, QSettings, QRectF, QPointF, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QPainter, QPen, QPaintEvent, QPalette, QPolygonF
+from PyQt6.QtGui import QAction, QColor, QFontMetrics, QPainter, QPen, QPaintEvent, QPolygonF
 from PyQt6.QtWidgets import (QApplication, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QBoxLayout, QSizePolicy, QMessageBox, QScrollArea, QToolButton)
 
 from artisanlib.axis_labels import AxisLabels
 from artisanlib.element_lanes import BACKGROUND_COLOR
 from artisanlib.hold_button import HoldButton
-from artisanlib.roast_assist import ATTENTION, BUTTON_MM, GUIDE_ACCENT, RoastAssist, raised
+from artisanlib.roast_assist import BUTTON_MM, RoastAssist
+from artisanlib.touch_theme import (T, SANS, CONDENSED, CARD_RADIUS, GRAPH_PALETTE, filled, font as theme_font, is_dark, raised,
+    register_fonts, use_graph_font)
+from artisanlib.graph_look import GraphLook
+from artisanlib.styles import push_button_style
 
 if TYPE_CHECKING:
     from artisanlib.main import ApplicationWindow # pylint: disable=unused-import
@@ -62,20 +66,22 @@ CONFIRM_TIMEOUT_MS: Final[int] = 3000 # a write not confirmed within this time i
 TASKBAR_PX: Final[int] = 48 # height of the Windows 11 taskbar that an auto-hidden taskbar shows over the window
 # bump to offer the display preset again on existing profiles. 2: line colours that can be told apart, a dashed
 # background roast, Artisan's own legend off (the legend row names the lines)
-PRESET_VERSION: Final[int] = 2
+# 3: the window and the graph in the panel's own colours (touch_theme.GRAPH_PALETTE), the lines brighter on them
+PRESET_VERSION: Final[int] = 3
 # The lines' colours of the display preset, by what the line is: (on a dark graph, on a light graph). Six colours that
 # can be told apart pairwise, also with a red or green colour vision deficiency: each set was searched for and passes,
 # for all 15 pairs, a colour difference of at least 8 (OKLab x 100) under simulated protanopia and deuteranopia and of
 # at least 15 with full colour vision, a lightness within the band for its surface and a contrast of 3:1 against it.
+# The dark set was searched for again on the preset's own graph background (contrast 5:1 and more there).
 # Before, on the FZ94 profile, BT, the background's BT, the exhaust temperature and the fan's steps were four reds,
 # and the rate of rise, the background's rate of rise and the drum's steps three blues
 LINE_COLORS: Final[dict[str, tuple[str, str]]] = {
-    'bt': ('#c6706b', '#923002'), # red: the beans
-    'et': ('#148922', '#49a478'), # green: the air
-    'deltabt': ('#a49807', '#ee560c'), # the rate of rise
-    'extra': ('#c338c3', '#b16cd9'), # the first extra curve (the exhaust temperature on the FZ94)
-    'fan': ('#0c7cf4', '#0b3ed2'),
-    'drum': ('#19a9b0', '#8a0c8b'),
+    'bt': ('#ff6f43', '#923002'), # ember: the beans
+    'et': ('#55ad6c', '#49a478'), # green: the air
+    'deltabt': ('#f5cc63', '#ee560c'), # the rate of rise
+    'extra': ('#ca8cdc', '#b16cd9'), # the first extra curve (the exhaust temperature on the FZ94)
+    'fan': ('#4487fa', '#0b3ed2'),
+    'drum': ('#62d8cd', '#8a0c8b'),
 }
 # bump to apply new layout defaults (apply_layout_defaults) on existing profiles, each once. 1: sliders hidden, as the
 # panel's presets and -/+ set fan and drum, and the readings in the row under the top row. 2: the background roast's
@@ -273,11 +279,12 @@ class SliderSection(QFrame):
             title_row.addWidget(run_button)
             self.run_buttons[state] = run_button
 
+        self.title.setContentsMargins(int(round(1.0 * mm)), 0, 0, 0)
         layout = QVBoxLayout(self)
         layout.setSpacing(int(round(1.0 * mm)))
         layout.setContentsMargins(*([int(round(1.5 * mm))] * 4))
         layout.addLayout(title_row)
-        layout.addLayout(value_row)
+        layout.addLayout(value_row, 1) # what height the column has left is air around the value
         layout.addWidget(self.actual)
         layout.addLayout(presets)
 
@@ -288,25 +295,30 @@ class SliderSection(QFrame):
         if color == self.style_color:
             return
         self.style_color = color
-        key, button_h = self.name.lower(), self.button_h
+        self.restyle()
+
+    # the look, in the colours of artisanlib/touch_theme.py: a card with the control's name and the preset in use in the
+    # colour of its line. Stop is the one button of the panel with red text: it is looked for in a hurry
+    def restyle(self) -> None:
+        color, key, h = self.style_color, self.name.lower(), self.button_h
         self.setStyleSheet(f"""
-            QFrame#touch_{key} {{ border: 1px solid rgba(128,128,128,0.35); border-radius: 8px; }}
-            QFrame#touch_{key}[problem="true"] {{ border: 2px solid #e05a5a; }}
-            QLabel#touch_{key}_title {{ font-size: {int(button_h * 0.42)}px; font-weight: bold; color: {color}; }}
-            QLabel#touch_{key}_value {{ font-size: {int(button_h * 0.7)}px; font-weight: bold; }}
-            QLabel#touch_{key}_actual {{ font-size: {int(button_h * 0.32)}px; color: rgba(160,160,160,1); }}
-            QLabel#touch_{key}_actual[problem="true"] {{ color: #e05a5a; font-weight: bold; }}
-            QPushButton {{ min-height: {button_h}px; font-size: {int(button_h * 0.36)}px; border-radius: 6px; }}
-            """ + raised() + f"""
-            QPushButton:disabled {{ color: rgba(128,128,128,0.6); }}
-            QPushButton[active="true"] {{ background: {color}; color: white; border-color: {color}; }}
-            QPushButton[cue="next"] {{ border: 2px dashed {GUIDE_ACCENT}; min-height: {button_h - 2}px; }}
-            QPushButton[cue="now"] {{ border: 3px solid {ATTENTION}; min-height: {button_h - 4}px; }}
-            QLabel#touch_{key}_actual[cue="next"] {{ color: {GUIDE_ACCENT}; }}
-            QLabel#touch_{key}_actual[cue="now"] {{ color: {ATTENTION}; font-weight: bold; }}
-            QPushButton#touch_{key}_on {{ background: rgba(40,160,70,0.85); color: white; }}
-            QPushButton#touch_{key}_off {{ background: rgba(110,110,110,0.6); color: white; }}
-            QPushButton#touch_{key}_off[hold="true"] {{ font-size: {int(button_h * 0.27)}px; }}
+            QFrame#touch_{key} {{ background: {T.surface}; border: 1px solid {T.line}; border-radius: {CARD_RADIUS}px; }}
+            QFrame#touch_{key}[problem="true"] {{ border: 2px solid {T.bad}; }}
+            QLabel {{ background: transparent; font-family: '{CONDENSED}'; }}
+            QLabel#touch_{key}_title {{ font-size: {int(h * 0.52)}px; font-weight: bold; color: {color}; }}
+            QLabel#touch_{key}_value {{ font-size: {int(h * 0.86)}px; font-weight: bold; color: {T.ink}; }}
+            QLabel#touch_{key}_actual {{ font-size: {int(h * 0.34)}px; color: {T.muted}; }}
+            QLabel#touch_{key}_actual[problem="true"] {{ color: {T.bad}; font-weight: bold; }}
+            """ + raised() + filled('QPushButton[active="true"]', color) + f"""
+            QPushButton {{ min-height: {h}px; font-family: '{CONDENSED}'; font-weight: bold; font-size: {int(h * 0.44)}px; }}
+            QPushButton:disabled {{ color: {T.faint}; background: {T.off}; }}
+            QPushButton[cue="next"] {{ border: 2px dashed {T.accent}; min-height: {h - 2}px; }}
+            QPushButton[cue="now"] {{ border: 4px solid {T.attention}; min-height: {h - 6}px; }}
+            QLabel#touch_{key}_actual[cue="next"] {{ color: {T.accent}; }}
+            QLabel#touch_{key}_actual[cue="now"] {{ color: {T.attention}; font-weight: bold; }}
+            QPushButton#touch_{key}_on {{ color: {T.good}; font-size: {int(h * 0.38)}px; }}
+            QPushButton#touch_{key}_off {{ color: {T.bad}; font-size: {int(h * 0.38)}px; }}
+            QPushButton#touch_{key}_off[hold="true"] {{ font-size: {int(h * 0.31)}px; }}
             """)
 
     def event_color(self) -> str:
@@ -503,6 +515,11 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
 
         mm = px_per_mm(aw)
         self.mm = mm
+        register_fonts()
+        T.use(is_dark(aw.qmc.palette.get('canvas', '')))
+        T.active = self.enabled
+        if T.active and aw.qmc.graphfont == 0: # later: aw.setFonts()
+            use_graph_font(aw)
         self.readings_sized:tuple[int, int] = (0, 0) # the width and height the readings were last given
         # the panel scrolls when the screen is too short for it: its rows are never squeezed into each other
         self.panel = QScrollArea()
@@ -513,7 +530,7 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         content = QFrame()
         content.setObjectName('touchPanelContent')
         self.panel.setWidget(content)
-        self.panel.setStyleSheet('QScrollArea#touchPanel, QFrame#touchPanelContent { background: transparent; }')
+        self.panel.setStyleSheet(f"QScrollArea#touchPanel, QFrame#touchPanelContent {{ background: transparent; }} QWidget {{ font-family: '{SANS}'; }}")
         viewport = self.panel.viewport()
         if viewport is not None:
             viewport.setAutoFillBackground(False)
@@ -557,11 +574,13 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.inner_width = 2 * column_width + columns.spacing() # what the readings over the columns have
         right.addWidget(self.assist.auto_button)
         for s in self.sections:
-            right.addWidget(s)
-        right.addStretch(1)
+            right.addWidget(s, len(s.preset_buttons)) # the column is filled to the bottom, as the left one is
+        if not self.sections:
+            right.addStretch(1)
         for column in (left, right):
             holder = QFrame()
             holder.setFixedWidth(column_width)
+            holder.setObjectName('touchColumn')
             holder.setLayout(column)
             columns.addWidget(holder)
         self.content = content
@@ -597,10 +616,13 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.off_guard = OffGuard(aw)
         # the line of messages under the graph ('AUTO: drum 30', 'Hold Stop to ...', 'Roast saved: ...') is where the
         # app answers a tap: at 1.6 mm it was not read
-        aw.messagelabel.setStyleSheet(f'QLabel {{ font-size: {int(round(3.2 * self.mm))}px; }}')
+        # (as a font, not a style: Artisan gives the line its style anew with every message)
+        aw.messagelabel.setFont(theme_font(3.2 * self.mm))
         # what the graph's axes are, written on it; the scale of the fan and drum steps up to the highest speed there
         # is a button for
         self.axis_labels = AxisLabels(aw.qmc, lambda: max((int(v) for s in self.sections for v in s.preset_buttons), default=0))
+        self.graph_look = GraphLook(aw.qmc)
+        self.style_top_row()
         self.readings_always_on()
         if layout_version < LAYOUT_VERSION:
             self.apply_layout_defaults(layout_version)
@@ -676,6 +698,39 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.readings_row = row
         return row
 
+    # the row over the graph in the panel's typeface: the timer and the phase times as numbers (not as seven segments),
+    # ON, OFF, START as the panel's buttons
+    def style_top_row(self) -> None:
+        aw = self.aw
+        aw.lcd1.set_numerals(CONDENSED)
+        for lcd in (aw.TPlcd, aw.DRYlcd, aw.FCslcd, aw.AUClcd):
+            lcd.set_numerals(CONDENSED, plain=True)
+        small, label = theme_font(2.6 * self.mm), theme_font(3.0 * self.mm)
+        for w in (aw.TP2DRYlabel, aw.DRY2FCslabel):
+            w.setFont(small)
+        for w in (aw.TPlabel, aw.DRYlabel, aw.FCslabel, aw.AUClabel):
+            w.setFont(label)
+        aw.roastLevelLabel.setFont(theme_font(3.0 * self.mm, condensed=True))
+        aw.roastLevelValue.setFont(theme_font(2.8 * self.mm, True))
+        # (the badge has a fixed size: its texts change with every reading)
+        aw.roastLevelLabel.setFixedHeight(QFontMetrics(aw.roastLevelLabel.font()).height())
+        T.top_size = (int(round(16 * self.mm)), int(round(8.5 * self.mm)), int(round(3.4 * self.mm)))
+        for button, kind in ((aw.buttonONOFF, 'ON' if aw.qmc.flagon else 'OFF'), (aw.buttonSTARTSTOP, 'STOP'), (aw.buttonRESET, 'RESET')):
+            button.setStyleSheet(push_button_style(bool(aw.simulator), kind, aw.main_button_min_height, aw.main_button_min_width,
+                aw.button_font_size, aw.button_border_radius))
+
+    # the window turned from dark to light or back (another theme): everything is styled again
+    def follow_theme(self) -> None:
+        dark = is_dark(self.aw.qmc.palette.get('canvas', ''))
+        if dark == T.dark:
+            return
+        T.use(dark)
+        self.assist.apply_styles()
+        for s in self.sections:
+            s.restyle()
+        self.style_top_row()
+        self.legend.update()
+
     # The readings larger than Artisan has them (35 px tall, 16 px a digit): as tall as the row allows, and as wide as
     # the panel has room for the ones shown. Artisan sets their size anew when the decimals or the channels change, so
     # this is looked at with every refresh and done again when it no longer holds
@@ -685,21 +740,21 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         shown = max(1, sum(1 for lcd in lcds if lcd.isVisible()))
         spacing = int(round(1.5 * self.mm))
         room = self.inner_width - (shown - 1) * spacing # the columns' width: the readings never widen the panel
-        width = max(80, min(int(round(30 * self.mm)), room // shown))
-        height = int(round(9.5 * self.mm))
-        if self.readings_sized == (width, height) and aw.lcd3.minimumWidth() == width and aw.lcd3.minimumHeight() == height:
+        # BT is what a roast is run by: it has the most room and the largest number, then the rate of rise, then ET;
+        # the extra channels are looked at now and then
+        shares:dict[QWidget, float] = {aw.lcd3: 1.24, aw.lcd5: 1.04, aw.lcd2: 1.04}
+        total = max(1.0, sum(shares.get(lcd, 0.9) for lcd in lcds if lcd.isVisible()))
+        def width_of(lcd:QWidget) -> int:
+            return max(80, min(int(round(36 * self.mm)), int(room * shares.get(lcd, 0.9) / total)))
+        width, height = width_of(aw.lcd3), int(round(10.8 * self.mm))
+        if self.readings_sized == (width, height) and all(lcd.minimumWidth() == width_of(lcd) and lcd.minimumHeight() == height for lcd in lcds if lcd.isVisible()):
             return
         self.readings_sized = (width, height)
         for lcd in lcds:
-            lcd.setMinimumWidth(width)
-            lcd.setMaximumWidth(width)
-            lcd.setMinimumHeight(height)
-            lcd.setMaximumHeight(height)
+            lcd.setFixedSize(width_of(lcd), height)
+            lcd.set_numerals(CONDENSED, scale=1.0 if lcd is aw.lcd3 else (0.84 if lcd in shares else 0.68))
         for label in aw.lcdFrame.findChildren(QLabel):
-            font = label.font()
-            if font.pixelSize() != int(round(2.3 * self.mm)):
-                font.setPixelSize(int(round(2.3 * self.mm)))
-                label.setFont(font)
+            label.setFont(theme_font(2.5 * self.mm, True, True))
 
     # Which side the panel is on. Right of the graph, with the fan and the drum at the screen's edge, suits the right
     # hand; View > 'Touch Controls on the Left' mirrors it for the left hand: the panel left of the graph, the fan and
@@ -857,6 +912,7 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
 
     def refresh(self) -> None:
         self.ensure_menu()
+        self.follow_theme()
         self.keep_toolbar_compact()
         self.roast_toolbar()
         self.hide_duplicate_readings()
@@ -977,9 +1033,10 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         box.setObjectName('touchPresetPrompt')
         box.setWindowTitle(QApplication.translate('Message', 'Roast screen display preset'))
         box.setText(QApplication.translate('Message', 'Apply the roast screen display preset?\n\n'
-            'Thicker BT/ET/RoR curves in colours that can be told apart, the background roast dashed, temperature axis '
+            'The window and the graph in the panel\'s warm colours, thicker BT/ET/RoR curves in colours that can be told apart, '
+            'the background roast dashed, temperature axis '
             '50-240 °C, 15 minute time axis, and fan/drum sliders in steps of 5. '
-            'It can be applied later from View > Roast Screen Display Preset.'))
+            'It can be applied later from View > Roast Screen Display Preset; Config > Themes brings another look back.'))
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         def answered(result:int) -> None:
             if result == QMessageBox.StandardButton.Yes:
@@ -1006,16 +1063,32 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         for s in self.sections:
             if s.name.lower() in color and s.n < len(qmc.EvalueColor):
                 qmc.EvalueColor[s.n] = color[s.name.lower()]
-        for tag in ('bt', 'et'):
-            aw.lcdpaletteB[tag], aw.lcdpaletteF[tag] = color[tag], '#ffffff'
+        for tag in ('bt', 'et', 'deltabt'): # a reading's number has its line's colour
+            aw.lcdpaletteB[tag], aw.lcdpaletteF[tag] = str(qmc.palette['canvas']), color[tag]
         aw.updateLCDcolors()
         aw.updateLCDproperties() # the extra readings' captions take the colour of their curve
         qmc.legendloc = 0 # Artisan's own legend, shown over the graph after a roast: the legend row names the lines
+
+    # the window and the graph in the colours of the panel (touch_theme.GRAPH_PALETTE): dark if the window was dark
+    def apply_graph_colors(self) -> None:
+        aw, qmc = self.aw, self.aw.qmc
+        dark = is_dark(qmc.palette.get('canvas', ''))
+        for name, pair in GRAPH_PALETTE.items():
+            qmc.palette[name] = pair[0 if dark else 1]
+        for tag in ('timer', 'deltaet', 'sv', 'phases'): # what has no line on the graph: cream, or quiet
+            aw.lcdpaletteB[tag] = qmc.palette['canvas']
+            aw.lcdpaletteF[tag] = qmc.palette['ylabel' if tag == 'sv' else 'text']
+        aw.lcdpaletteB['rstimer'], aw.lcdpaletteF['rstimer'] = qmc.palette['canvas'], ('#a9c8f5' if dark else '#2c62b0') # the time since DROP: cool
+        qmc.gridalpha, qmc.gridthickness = 0.22, 1.0
+        qmc.temp_grid = qmc.time_grid = True
+        qmc.glow = 1 # the lines glow a little on a dark graph
+        aw.updateCanvasColors(checkColors=False)
 
     # thicker main curves, temperature and time axes fitted to this machine's roasts, sliders snapping to the step
     def apply_display_preset(self) -> None:
         qmc = self.aw.qmc
         try:
+            self.apply_graph_colors()
             self.apply_line_colors()
             qmc.BTlinewidth = 4.0
             qmc.ETlinewidth = 3.0
@@ -1047,9 +1120,7 @@ class GraphLegend(QWidget):
         super().__init__()
         self.setObjectName('graph_legend')
         self.items:list[tuple[str, str, str, int]] = []
-        font = self.font()
-        font.setPixelSize(max(9, int(round(9 * mm * 0.24))))
-        self.setFont(font)
+        self.setFont(theme_font(max(9.0, 9 * mm * 0.265), condensed=True)) # narrow: fourteen names beside the toolbar
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(self.ROWS * self.fontMetrics().lineSpacing() + 4)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -1086,7 +1157,7 @@ class GraphLegend(QWidget):
         columns = max(sum(1 for item in self.items if item[3] == row) for row in range(self.ROWS))
         column_w = self.width() / columns
         sample_w = self.sample_width(column_w)
-        text_color = self.palette().color(QPalette.ColorRole.WindowText)
+        text_color = QColor(T.muted)
         placed = [0] * self.ROWS
         for kind, color, name, row in self.items:
             x, y = placed[row] * column_w, 2 + row * line_h
