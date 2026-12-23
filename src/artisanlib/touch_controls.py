@@ -44,7 +44,7 @@ from artisanlib.hold_button import HoldButton
 from artisanlib.roast_assist import BUTTON_MM, RoastAssist
 from artisanlib.touch_theme import (T, SANS, CONDENSED, CARD_RADIUS, GRAPH_PALETTE, filled, font as theme_font, is_dark, raised,
     register_fonts, use_graph_font)
-from artisanlib.graph_look import GraphLook
+from artisanlib.graph_look import GraphLook, own_colors
 from artisanlib.styles import push_button_style
 
 if TYPE_CHECKING:
@@ -756,6 +756,18 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         for label in aw.lcdFrame.findChildren(QLabel):
             label.setFont(theme_font(2.5 * self.mm, True, True))
 
+    # An extra reading's number has the colour of its curve, as its caption has and as BT's, ET's and the rate of
+    # rise's numbers have (Artisan gives the numbers of all the extra readings one colour): the exhaust temperature
+    # is one colour wherever it shows. A reading with no curve on the graph stays quiet. Looked at with every
+    # refresh: the colours and which curves are shown can be changed in Artisan's dialogs
+    def color_extra_readings(self) -> None:
+        aw, qmc = self.aw, self.aw.qmc
+        own = own_colors(str(qmc.palette.get('background', '')))
+        for lcds, colors, shown in ((aw.extraLCD1, qmc.extradevicecolor1, aw.extraCurveVisibility1),
+                (aw.extraLCD2, qmc.extradevicecolor2, aw.extraCurveVisibility2)):
+            for i, lcd in enumerate(lcds):
+                lcd.set_ink(str(colors[i])[:7] if own and i < len(colors) and i < len(shown) and shown[i] else '')
+
     # Which side the panel is on. Right of the graph, with the fan and the drum at the screen's edge, suits the right
     # hand; View > 'Touch Controls on the Left' mirrors it for the left hand: the panel left of the graph, the fan and
     # the drum at the left edge. QSettings TouchControls/leftHanded
@@ -917,6 +929,7 @@ class TouchControls(QObject): # pyright: ignore[reportGeneralTypeIssues]
         self.roast_toolbar()
         self.hide_duplicate_readings()
         self.size_readings()
+        self.color_extra_readings()
         self.legend.set_items(self.legend_items())
         self.assist.refresh() # also records the element state at CHARGE when the panel is hidden
         if self.panel.isVisible():

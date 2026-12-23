@@ -546,7 +546,13 @@ class MyQLCDNumber(QLCDNumber):
     numerals:str = '' # the font family; empty: seven segments
     numerals_plain = False # without the frame and the background
     numerals_scale = 1.0
+    ink = '' # the number's colour where it is not the stylesheet's: an extra reading has the colour of its curve
     shown = ''
+
+    def set_ink(self, color:str) -> None:
+        if self.ink != color:
+            self.ink = color
+            self.update()
 
     def set_numerals(self, family:str, plain:bool = False, scale:float = 1.0) -> None:
         if (self.numerals, self.numerals_plain, self.numerals_scale) != (family, plain, scale):
@@ -570,7 +576,7 @@ class MyQLCDNumber(QLCDNumber):
         if not self.numerals_plain:
             self.drawFrame(painter)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.setPen(QColor(self.ink) if self.ink else self.palette().color(self.foregroundRole()))
         text = self.shown.strip()
         if text and not text.strip('-u. '): # no reading
             text = '––'

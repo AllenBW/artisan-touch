@@ -330,6 +330,16 @@ class Driver:
                 self.panel_places = places
                 self.record('panel_places', phase=phase, places=places)
                 return
+            # a window that is no longer maximized moves every button: said by its name, not as 31 moved buttons
+            self.record('window', phase=phase, maximized=aw.isMaximized(), rect=list(aw.geometry().getRect()),
+                least=[aw.minimumSizeHint().width(), aw.minimumSizeHint().height()])
+            if self.maximize:
+                self.check(aw.isMaximized(), f'the window is still maximized {phase} ({aw.geometry().getRect()}, needs at least {aw.minimumSizeHint().height()} px)')
+            if aw.extraLCD1 and qmc.extradevicecolor1 and aw.extraCurveVisibility1 and aw.extraCurveVisibility1[0]:
+                self.check(aw.extraLCD1[0].ink == str(qmc.extradevicecolor1[0])[:7] and aw.extraLCD1[0].ink != '',
+                    f"the first extra reading's number has its curve's colour {phase} ({aw.extraLCD1[0].ink!r}, curve {qmc.extradevicecolor1[0]!r})")
+            if aw.extraLCD2 and aw.extraCurveVisibility2 and not aw.extraCurveVisibility2[0]:
+                self.check(aw.extraLCD2[0].ink == '', f'a reading with no curve keeps the quiet colour {phase} ({aw.extraLCD2[0].ink!r})')
             moved = {n: (first[n], p) for n, p in places.items() if n in first and first[n] != p}
             self.record('panel_places', phase=phase, moved=moved)
             self.check(not moved, f'panel buttons in place {phase} ({len(places)} buttons' + (f', moved: {dict(list(moved.items())[:3])}' if moved else '') + ')')
