@@ -1,5 +1,6 @@
 # The checks for every push and pull request to main: ruff, pylint, mypy and codespell on Linux, pytest on macOS
-# (Linux runners lack the Qt libraries the tests need).
+# (Linux runners lack the Qt libraries the tests need). Both runners are pinned: in December 2026 three runs
+# in a row on macos-latest ended without a runner ever taking the pytest job.
 #
 # Only GitHub's own actions (checkout, setup-python) are used, pinned to a full commit, and the token can only read.
 # Each tool comes from PyPI at the version in src/requirements-dev.txt; nothing else is downloaded or published.
@@ -57,7 +58,7 @@ jobs:
 
   pytest:
     name: pytest
-    runs-on: macos-latest
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
