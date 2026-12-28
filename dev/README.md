@@ -249,6 +249,10 @@ Names the roast level reached so far (Half City, City, City+, Full City) and cou
 - **Start from last:** fills in the last brew of the same bean and method, so you only change what you changed.
 - **Header:** shows the roast's first crack, drop, development and loss next to earlier tastings. This lets the cup be checked against the roast decisions.
 
+- **Numbers are numbers:** dose, yield, time and water temperature are numbers or left empty. Anything else (`.`, `18g`) is not saved: the dialog says which field and stays open. A grind setting may be any text (`2.3.1`, `A5`).
+- **A saved tasting can be put right or taken out:** the tastings of the chosen roast are shown one at a time under the roast (*Older* steps through them). *Correct* fills the form with the one shown, and *Save correction* puts what the form then holds in its place. *Remove* has to be held; a tap only says so.
+- **Nothing in the file is rewritten:** a correction is a new line that names the tasting it replaces (`"replaces": "<id>"`, with `corrected` beside the original `recorded`), a removal a line `{"removes": "<id>"}`. The earlier lines stay, so the roast archive has every version. A build older than this one reads such a file too, but lists a corrected tasting twice and a removed one still.
+
 Entries are appended to `tasting-log.jsonl` in the roast folder, so they travel with the roasts. The agent reads them (`list_tastings`) and can log a tasting you tell it (`add_tasting`).
 
 ## Agent panel (in the app)

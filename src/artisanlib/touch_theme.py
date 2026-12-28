@@ -202,7 +202,7 @@ def dialog_style(h:int) -> str:
         for name in ('setup_apply', 'weigh_apply', 'tasting_save', 'agent_send'))
     return (f" QDialog, QMainWindow {{ background: {T.window}; }} QDialog QWidget {{ font-family: '{SANS}'; }}"
         f' QLabel {{ color: {T.muted}; background: transparent; font-size: {int(h * 0.32)}px; }}'
-        f' QLabel#setup_plan, QLabel#plan_text, QLabel#weigh_result, QLabel#tasting_last {{ color: {T.ink}; }}'
+        f' QLabel#setup_plan, QLabel#plan_text, QLabel#weigh_result, QLabel#tasting_last, QLabel#tasting_earlier {{ color: {T.ink}; }}'
         f' QLabel#plan_text {{ font-size: {int(h * 0.38)}px; }}'
         + raised() + f' QPushButton {{ min-height: {h}px; min-width: {int(h * 1.2)}px; padding: 0px {int(h * 0.22)}px; font-size: {int(h * 0.36)}px; }}'
         + chosen + resting('QPushButton:disabled') +
