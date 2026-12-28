@@ -28510,6 +28510,13 @@ def main() -> None:
             _log.exception(e)
             appWindow.sendmessage(f'{addon.__name__.rsplit(".", 1)[-1]} not started: {e}')
 
+    # no window larger than the screen or partly off it: a dialog's buttons are always in reach
+    try:
+        from artisanlib import window_fit
+        window_fit.install(app)
+    except Exception as e: # pylint: disable=broad-except
+        _log.exception(e)
+
     # the launcher (dev/run-dev.ps1) says which build this is and what is being captured
     build_info = os.environ.get('ARTISAN_BUILD_INFO', '').strip()
     if build_info:

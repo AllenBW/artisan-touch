@@ -49,7 +49,7 @@ from collections.abc import Callable
 from PyQt6.QtCore import Qt, QObject, QRectF, QSettings, QSize, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QResizeEvent, QMouseEvent, QPaintEvent, QPainter, QPen, QFontMetrics
 from PyQt6.QtWidgets import (QApplication, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QDialog, QComboBox, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QButtonGroup)
+    QDialog, QComboBox, QLineEdit, QListWidget, QListWidgetItem, QSizePolicy, QButtonGroup, QScrollArea)
 
 from artisanlib.hold_button import HoldButton
 from artisanlib.bean_plans import (ACTION_ETA_SHOWN, BeanPlans, at_level, default_path as bean_plans_path,
@@ -326,6 +326,18 @@ class GuideLabel(QLabel):
         return QSize(0, self.floor)
 
 
+def scrolled(text:QLabel) -> QScrollArea:
+    """A text that can be longer than its dialog has room for (a plan with many actions and lessons), scrolling in place:
+    the dialog keeps its size, and its buttons their place on the screen."""
+    area = QScrollArea()
+    area.setWidgetResizable(True)
+    area.setFrameShape(QFrame.Shape.NoFrame)
+    area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    text.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    area.setWidget(text)
+    return area
+
+
 class PlanDialog(QDialog):
     """The whole plan for the bean on the roaster, as it applies to this batch: what it is, its targets, the cue of each
     phase, what was learned in earlier roasts, and everything there is to do in this roast in the order it comes up
@@ -361,9 +373,42 @@ class PlanDialog(QDialog):
         buttons.addWidget(close)
         layout = QVBoxLayout(self)
         dialog_room(layout, mm)
-        layout.addWidget(text, 1)
+        layout.addWidget(scrolled(text), 1)
         layout.addLayout(buttons)
         self.resize(int(170 * mm), int(120 * mm))
+
+
+class ActionsDialog(QDialog):
+    """Everything that is still to do in this roast, in the order it comes up, as the list under the guide has it (who,
+    what, when) but all of it: that list has room for a few rows. As it stood when it was opened."""
+
+    def __init__(self, aw:'ApplicationWindow', assist:'RoastAssist', mm:float) -> None:
+        super().__init__(aw)
+        self.setWindowTitle(QApplication.translate('Form Caption', 'Still to do in this roast'))
+        self.setStyleSheet(touch_style(mm))
+        rows = assist.action_rows
+        body = (f'<table width="100%" cellspacing="0" cellpadding="3">{assist.action_titles()}{"".join(rows)}</table>' if rows
+            else 'Nothing is left to do.')
+        text = QLabel(body)
+        text.setObjectName('plan_text')
+        text.setTextFormat(Qt.TextFormat.RichText) # made here: names and times are escaped where the rows are built
+        text.setWordWrap(True)
+        legend = QLabel('WHO:  A = AUTO sets it (when armed)   ·   ● = you, by hand')
+        legend.setObjectName('actions_legend')
+        legend.setWordWrap(True)
+        close = QPushButton(QApplication.translate('Button', 'Close'))
+        close.setObjectName('actions_close')
+        close.setDefault(True)
+        close.clicked.connect(self.accept)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        buttons.addWidget(close)
+        layout = QVBoxLayout(self)
+        dialog_room(layout, mm)
+        layout.addWidget(scrolled(text), 1)
+        layout.addWidget(legend)
+        layout.addLayout(buttons)
+        self.resize(int(110 * mm), int(125 * mm))
 
 
 class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
@@ -505,14 +550,17 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         # not pressed. Its words are the app's own names and escaped text of the plan, laid out as a table
         self.queue_px = int(t * 0.42)
         self.queue = TapLabel() # takes a tap: what is asked for now is dismissed
-        self.queue.on_tap = self.dismiss_alerts
+        self.queue.on_tap = self.queue_tapped
+        self.action_rows:list[str] = [] # every row of what is to do, as HTML (the list itself shows the first few)
         self.queue.setObjectName('assist_queue')
         self.queue.setTextFormat(Qt.TextFormat.RichText)
         self.queue.setWordWrap(True) # the table takes the label's width, so that 'when' is at its right edge
         self.queue.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.queue.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.queue.setFixedHeight(ACTION_ROWS * QFontMetrics(theme_font(self.queue_px, True)).lineSpacing() + 4)
         self.queue_hint_px = int(t * 0.28)
+        # the rows, and the line of column titles over them
+        self.queue.setFixedHeight(ACTION_ROWS * QFontMetrics(theme_font(self.queue_px, True)).lineSpacing()
+            + QFontMetrics(theme_font(self.queue_hint_px, False)).lineSpacing() + 4)
         self.queue_text = ''
         self.actions_said = '' # the list in plain words, for the agent
         # AUTO: off until tapped, lit while armed, and one tap to stop (placed by the touch panel over fan and drum)
@@ -1529,18 +1577,40 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 bullet = f'<span style="color:{T.accent}"><b>A</b></span>' if auto else '●'
                 rows.append(f'<tr><td width="9%"{colored(color)}>{bullet}</td><td width="59%"{colored(color)}><b>{html.escape(name)}</b></td>'
                     f'<td width="32%" align="right"{colored(when_color)}><b>{html.escape(when)}</b></td></tr>')
+        self.action_rows = list(rows) # all of them: a tap on the list shows them (open_actions)
         room = ACTION_ROWS - (1 if self.alert_level >= 0 else 0) # the last row says how to make an alert stop
         if len(rows) > room:
             more = len(rows) - (room - 1)
-            rows = [*rows[:room - 1], f'<tr><td></td><td colspan="2" style="color:{T.faint}">+ {more} more</td></tr>']
+            rows = [*rows[:room - 1], f'<tr><td></td><td colspan="2" style="color:{T.faint}">+ {more} more · tap for all</td></tr>']
         if self.alert_level >= 0: # something is asked for: how to make it stop
             rows.append(f'<tr><td colspan="3" style="font-size:{self.queue_hint_px}px;color:{T.attention}">asked until done · tap this list to dismiss'
                 + ('!' * self.alert_level) + '</td></tr>')
-        text = f'<table width="100%" cellspacing="0" cellpadding="0">{"".join(rows)}</table>' if rows else ''
+        text = (f'<table width="100%" cellspacing="0" cellpadding="0">{self.action_titles()}{"".join(rows)}</table>') if rows else ''
         self.actions_said = '; '.join(said)
         if text != self.queue_text:
             self.queue_text = text
             self.queue.setText(text)
+
+    # what the three places of a row are, in small print over the list: a bare 'A' or '●' at the left edge said nothing
+    # to someone who had not read about it
+    def action_titles(self) -> str:
+        style = f'font-size:{self.queue_hint_px}px;color:{T.faint}'
+        return (f'<tr><td width="9%" style="{style}">WHO</td><td width="59%" style="{style}">WHAT</td>'
+            f'<td width="32%" align="right" style="{style}">WHEN</td></tr>')
+
+    # A tap on the list of what is to do: what is asked for now is dismissed; with nothing asked for, the whole list is
+    # shown (the list under the guide has room for a few rows and says '+ 10 more')
+    def queue_tapped(self) -> None:
+        if self.alert_level >= 0:
+            self.dismiss_alerts()
+        else:
+            self.open_actions()
+
+    def open_actions(self) -> None:
+        dlg = ActionsDialog(self.aw, self, self.mm)
+        dlg.setObjectName('assist_actions_dialog')
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.open()
 
     # ---- the whole plan
 
@@ -1919,7 +1989,11 @@ class RoastSetupDialog(QDialog):
         self.plan.setObjectName('setup_plan')
         self.plan.setTextFormat(Qt.TextFormat.PlainText)
         self.plan.setWordWrap(True)
-        self.plan.setVisible(False)
+        # a plan with many actions is taller than the dialog has room for: it scrolls, and takes no more than a share
+        # of the dialog (with ten actions it had pushed Apply and Cancel under the bottom of the screen)
+        self.plan_area = scrolled(self.plan)
+        self.plan_area.setMaximumHeight(int(42 * mm))
+        self.plan_area.setVisible(False)
         self.target_chosen = False # a target level tapped in this dialog is not replaced by a plan's
         self.weight = QLineEdit(str(int(assist.weight_in_g())) if assist.weight_in_g() else '')
         self.weight.setObjectName('setup_weight')
@@ -1971,7 +2045,7 @@ class RoastSetupDialog(QDialog):
             layout.addWidget(QLabel(label))
             layout.addWidget(w2)
         layout.addLayout(self.recent_grid)
-        layout.addWidget(self.plan)
+        layout.addWidget(self.plan_area)
         layout.addWidget(QLabel('Green weight (g)'))
         layout.addLayout(wrow)
         layout.addLayout(prow)
@@ -2029,7 +2103,7 @@ class RoastSetupDialog(QDialog):
             lines.append('Actions:')
             lines.extend(f"  ●  {name}   ·   {when_tag(action['at'])}" for action in plan['actions'] for name in action_tags(action))
         self.plan.setText('\n'.join(lines))
-        self.plan.setVisible(bool(self.plan.text()))
+        self.plan_area.setVisible(bool(self.plan.text()))
 
     def set_weight(self, v:int) -> None:
         self.weight.setText(str(v)) # updates the background list through textChanged
