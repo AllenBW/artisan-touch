@@ -329,6 +329,7 @@ def test_a_correction_of_a_tasting_taken_out_meanwhile_is_not_lost(opened:Any, l
     dlg.fields['dose_g'].setText('19')
     dlg.save()
     assert log.entries() == [] and dlg.result() == 0 and 'no longer' in dlg.message.text() and dlg.editing is None
+    dlg.moved_at = None # once the message could be read
     dlg.save() # again: as a new tasting
     assert [e['dose_g'] for e in log.entries()] == [19.0] and 'replaces' not in log.entries()[0] and dlg.result() == 1
 
@@ -566,7 +567,7 @@ def test_the_dialog_opens_on_a_long_log_in_the_time_it_takes_to_read_it_once(ope
     dlg.close()
 
 
-def test_what_is_read_is_read_again_when_the_file_changes(log:TastingLog) -> None:
+def test_what_is_read_is_read_again_when_the_file_changes(log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
     first = log.add(brew())
     assert len(log.entries()) == 1 and len(log.entries()) == 1
     with open(log.path, 'a', encoding='utf-8') as f: # by another program: an agent on another computer, a sync
@@ -574,8 +575,12 @@ def test_what_is_read_is_read_again_when_the_file_changes(log:TastingLog) -> Non
     assert [e['id'] for e in log.entries()] == [first['id'], 'other']
     log.entries()[0]['dose_g'] = 99.0 # what a caller does to what it was given changes nothing for the next
     assert log.entries()[0]['dose_g'] == 18.0
+    now = time.monotonic()
+    monkeypatch.setattr(tasting_log, 'time', SimpleNamespace(monotonic=lambda: now))
     os.remove(log.path)
-    assert log.entries() == []
+    assert len(log.entries()) == 2 and log.refused() # it may be missing for a moment only
+    now += 1.1
+    assert log.entries() == [] and not log.refused()
 
 
 # ---- the dialog: Older while correcting, and the hold on Remove with a real press
@@ -710,6 +715,7 @@ def test_correct_on_a_tasting_taken_out_elsewhere_says_so(opened:Any, log:Tastin
     assert dlg.editing is None and 'no longer in the log' in dlg.message.text()
     assert dlg.earlier.isHidden() and dlg.correct_button.isHidden() and 'correction' not in dlg.save_button.text().lower()
     dlg.fields['dose_g'].setText('18')
+    dlg.moved_at = None # once the message could be read
     dlg.save() # the form is a new tasting
     assert len(log.entries()) == 1 and 'replaces' not in log.entries()[0]
 
@@ -930,7 +936,7 @@ def test_a_log_read_in_part_or_whose_folder_is_away_is_not_an_empty_one(log:Tast
     assert [e['id'] for e in log.entries()] == [kept['id']] and log.refused()
     monkeypatch.delattr(tasting_log, 'open')
     os.remove(log.path)
-    assert log.entries() == [] and not log.refused() # the folder is there and the file is not: this is an empty log
+    assert log.entries() == [] and not log.refused() # the folder is there, the file is not (no wait: REFUSED_S is 0): an empty log
 
 
 def test_a_tasting_whose_line_was_doubled_is_answered_and_not_copied(opened:Any, log:TastingLog) -> None:
@@ -968,3 +974,109 @@ def test_after_a_tasting_has_gone_a_quick_second_tap_corrects_no_other(opened:An
     TastingLog(log.path).remove(first['id'])
     dlg.remove_button.acted.emit() # its correction is over, and the message says what Save does then
     assert corrected(dlg) is None and 'no longer in the log' in dlg.message.text() and 'Save now logs' in dlg.message.text()
+
+
+# ---- from the second look at those fixes (2026-12-28): three ways left to a second copy of a tasting
+
+class Clock:
+    """The clock of the module, in a test's hand."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch:pytest.MonkeyPatch) -> Clock:
+    c = Clock()
+    monkeypatch.setattr(tasting_log, 'time', c)
+    return c
+
+
+def doses(log:TastingLog) -> list[Any]:
+    """The doses of the tastings that are in the file, read afresh."""
+    return [e.get('dose_g') for e in TastingLog(log.path).entries()]
+
+
+@pytest.mark.parametrize('correcting', [True, False])
+@pytest.mark.parametrize('button', ['remove', 'correct', 'save'])
+def test_a_log_missing_for_a_moment_is_not_an_empty_one(opened:Any, log:TastingLog, clock:Clock, button:str, correcting:bool) -> None:
+    # a sync that puts a new version in place may delete the old file first
+    log.add(brew(dose_g=81.0))
+    dlg = opened()
+    if correcting:
+        dlg.start_correction()
+    dlg.fields['dose_g'].setText('18')
+    tap = {'remove': dlg.remove_button.acted.emit, 'correct': dlg.correct_button.click, 'save': dlg.save}[button]
+    before, held = seen(dlg), raw(log)
+    away = Path(log.path).with_suffix('.away')
+    os.rename(log.path, away)
+    for _ in range(2):
+        tap()
+        assert says_it_cannot_be_read(dlg) and seen(dlg) == before and dlg.result() == 0 and dlg.saved_stub == []
+        assert button != 'save' or 'Not saved' in dlg.message.text()
+        clock.now += 0.4
+    assert not Path(log.path).exists() # and no new file was started, for the sync to replace
+    os.rename(away, log.path)
+    clock.now += 1.0
+    assert raw(log) == held
+    dlg.save()
+    assert dlg.result() == 1 and doses(log) == ([18.0] if correcting else [81.0, 18.0])
+
+
+def test_a_log_still_missing_after_a_second_is_gone_and_a_new_one_is_started(opened:Any, log:TastingLog, clock:Clock) -> None:
+    log.add(brew(dose_g=81.0))
+    dlg = opened()
+    dlg.fields['dose_g'].setText('18')
+    os.remove(log.path)
+    dlg.save()
+    assert 'Not saved' in dlg.message.text() and dlg.result() == 0 and not Path(log.path).exists()
+    clock.now += 1.1
+    dlg.save()
+    assert dlg.result() == 1 and doses(log) == [18.0]
+
+
+@pytest.mark.usefixtures('clock')
+def test_the_first_tasting_ever_is_saved_at_once(opened:Any, log:TastingLog) -> None:
+    dlg = opened()
+    assert not Path(log.path).exists() and dlg.message.text() == ''
+    dlg.fields['dose_g'].setText('18')
+    dlg.save()
+    assert dlg.result() == 1 and doses(log) == [18.0]
+
+
+def test_a_correction_beside_another_computers_line_is_made_once(opened:Any, log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
+    log.add(brew(dose_g=81.0))
+    dlg = opened()
+    dlg.start_correction()
+    dlg.fields['dose_g'].setText('18')
+    real = TastingLog.write
+    def beside(self:TastingLog, line:dict[str, Any]) -> None: # it arrives between the reading and the writing
+        with open(self.path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps({**brew(dose_g=30.0), 'id': 'other'}) + '\n')
+        real(self, line)
+    monkeypatch.setattr(TastingLog, 'write', beside)
+    dlg.save()
+    assert dlg.result() == 1 and doses(log) == [18.0, 30.0]
+    assert len(dlg.saved_stub) == 1 and 'Tasting corrected: ' in dlg.aw_stub.messages[0]
+
+
+def test_a_quick_second_tap_on_save_logs_no_copy_of_a_tasting_corrected_elsewhere(opened:Any, log:TastingLog, clock:Clock) -> None:
+    only = log.add(brew(dose_g=81.0))
+    dlg = opened()
+    dlg.start_correction()
+    dlg.fields['dose_g'].setText('18')
+    TastingLog(log.path).replace(only['id'], brew(dose_g=18.5)) # on another computer
+    dlg.save()
+    said = dlg.message.text()
+    assert 'Save now logs' in said
+    clock.now += 0.3
+    dlg.save() # the second tap of two
+    dlg.remove_button.acted.emit() # nor does Remove take the one that came in its place
+    assert dlg.result() == 0 and dlg.message.text() == said and doses(log) == [18.5]
+    assert dlg.fields['dose_g'].text() == '18' # what was typed is kept
+    clock.now += 1.0
+    dlg.save() # once it could be read
+    assert dlg.result() == 1 and doses(log) == [18.5, 18.0]
