@@ -3,12 +3,14 @@ log that already holds such an entry still opens, and a saved tasting can be cor
 made up."""
 
 import os
+import builtins
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 import json
 import time
 from pathlib import Path
+from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -19,6 +21,7 @@ from PyQt6.QtWidgets import QApplication, QWidget
 
 from artisanlib import tasting_log
 from artisanlib.hold_button import HOLD_MS
+from artisanlib.roast_tools import RoastTools
 from artisanlib.tasting_log import TastingDialog, TastingLog, describe
 
 ROASTS = [
@@ -322,10 +325,11 @@ def test_a_correction_of_a_tasting_taken_out_meanwhile_is_not_lost(opened:Any, l
     first = log.add(brew())
     dlg = opened()
     dlg.start_correction()
-    log.remove(first['id']) # by an agent, or on another computer that shares the roast folder
+    log.remove(first['id']) # on another computer that shares the roast folder
     dlg.fields['dose_g'].setText('19')
     dlg.save()
     assert log.entries() == [] and dlg.result() == 0 and 'no longer' in dlg.message.text() and dlg.editing is None
+    dlg.moved_at = None # once the message could be read
     dlg.save() # again: as a new tasting
     assert [e['dose_g'] for e in log.entries()] == [19.0] and 'replaces' not in log.entries()[0] and dlg.result() == 1
 
@@ -563,7 +567,7 @@ def test_the_dialog_opens_on_a_long_log_in_the_time_it_takes_to_read_it_once(ope
     dlg.close()
 
 
-def test_what_is_read_is_read_again_when_the_file_changes(log:TastingLog) -> None:
+def test_what_is_read_is_read_again_when_the_file_changes(log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
     first = log.add(brew())
     assert len(log.entries()) == 1 and len(log.entries()) == 1
     with open(log.path, 'a', encoding='utf-8') as f: # by another program: an agent on another computer, a sync
@@ -571,8 +575,12 @@ def test_what_is_read_is_read_again_when_the_file_changes(log:TastingLog) -> Non
     assert [e['id'] for e in log.entries()] == [first['id'], 'other']
     log.entries()[0]['dose_g'] = 99.0 # what a caller does to what it was given changes nothing for the next
     assert log.entries()[0]['dose_g'] == 18.0
+    now = time.monotonic()
+    monkeypatch.setattr(tasting_log, 'time', SimpleNamespace(monotonic=lambda: now))
     os.remove(log.path)
-    assert log.entries() == []
+    assert len(log.entries()) == 2 and log.refused() # it may be missing for a moment only
+    now += 1.1
+    assert log.entries() == [] and not log.refused()
 
 
 # ---- the dialog: Older while correcting, and the hold on Remove with a real press
@@ -654,3 +662,421 @@ def test_a_correction_is_of_the_day_it_was_tasted_and_is_not_what_the_next_tasti
     now = log.entries()[0]
     assert now['recorded'] == '2026-12-20T10:00:00+00:00' and now['corrected'] != now['recorded'] and now['days_off_roast'] == 2
     assert FakeSettings.values == {} # the method and the grinder remembered for the next tasting are not the corrected one's
+
+
+# ---- from the second look of the blind review (2026-12-28)
+
+def test_a_log_that_cannot_be_read_for_a_moment_is_read_again(log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
+    # another program holds the file for an instant (a sync, a virus scanner): the empty reading of that instant is
+    # not kept as what the log holds
+    first = log.add(brew())
+    def held(*_:Any, **__:Any) -> Any:
+        raise PermissionError(13, 'made up: the file is held by another program')
+    monkeypatch.setattr(tasting_log, 'open', held, raising=False)
+    monkeypatch.setattr(tasting_log, 'REFUSED_S', 0.0, raising=False)
+    log = TastingLog(log.path) # as after a start: nothing was read yet
+    assert log.entries() == [] and log.refused() # nothing can be read just now, and that is known
+    monkeypatch.delattr(tasting_log, 'open')
+    assert [e['id'] for e in log.entries()] == [first['id']] # the file is as it was: so is what is listed
+    assert not log.refused()
+
+
+def test_a_reading_that_worked_is_still_kept(log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
+    log.add(brew())
+    reads:list[int] = []
+    real = TastingLog.lines
+    def counted(self:TastingLog) -> list[dict[str, Any]]:
+        reads.append(1)
+        return real(self)
+    monkeypatch.setattr(TastingLog, 'lines', counted)
+    for _ in range(5):
+        assert len(log.entries()) == 1
+    assert len(reads) == 1
+
+
+def test_a_hold_on_a_tasting_taken_out_elsewhere_says_so(opened:Any, log:TastingLog) -> None:
+    first, second = log.add(brew()), log.add(brew(method='Pour-over'))
+    dlg = opened()
+    assert 'Pour-over' in dlg.earlier.full
+    TastingLog(log.path).remove(second['id']) # on another computer that shares the roast folder
+    dlg.remove_button.acted.emit()
+    assert 'no longer in the log' in dlg.message.text() and 'Removed' not in dlg.message.text()
+    assert [e['id'] for e in log.entries()] == [first['id']] # the other one is not touched
+    assert 'Tasted before (1 of 1)' in dlg.earlier.full and 'Espresso' in dlg.earlier.full # and what is shown is what is there
+    assert '1 tasting' in dlg.roasts.item(0).text() and '2 tastings' not in dlg.roasts.item(0).text()
+    assert dlg.saved_stub == [] and dlg.aw_stub.messages == []
+
+
+def test_correct_on_a_tasting_taken_out_elsewhere_says_so(opened:Any, log:TastingLog) -> None:
+    only = log.add(brew())
+    dlg = opened()
+    TastingLog(log.path).remove(only['id'])
+    dlg.start_correction()
+    assert dlg.editing is None and 'no longer in the log' in dlg.message.text()
+    assert dlg.earlier.isHidden() and dlg.correct_button.isHidden() and 'correction' not in dlg.save_button.text().lower()
+    dlg.fields['dose_g'].setText('18')
+    dlg.moved_at = None # once the message could be read
+    dlg.save() # the form is a new tasting
+    assert len(log.entries()) == 1 and 'replaces' not in log.entries()[0]
+
+
+# ---- from the blind review of that change (2026-12-28): a log that cannot be read is not an empty one
+
+class Refusal:
+    """The log changes and cannot be read from then on, as while a sync writes it; the tries to open it are counted.
+    The clock of the module is this one's, so that nothing here depends on how fast the computer is."""
+
+    def __init__(self, path:str, real:bool, monkeypatch:pytest.MonkeyPatch) -> None:
+        self.path = path
+        self.real = real # refused by the system (chmod), else made up
+        self.on = False
+        self.tries = 0
+        self.now = 1000.0
+        monkeypatch.setattr(tasting_log, 'open', self.open, raising=False)
+        monkeypatch.setattr(tasting_log, 'time', SimpleNamespace(monotonic=lambda: self.now), raising=False)
+
+    def open(self, *args:Any, **kwargs:Any) -> Any:
+        self.tries += 1
+        if self.on and not self.real:
+            raise PermissionError(13, 'made up: the file is held by another program')
+        return builtins.open(*args, **kwargs) # noqa: SIM115 # pylint: disable=consider-using-with,unspecified-encoding
+
+    def start(self) -> None:
+        os.utime(self.path, (1.0, 1.0)) # another time than when it was last read: it is looked at again
+        self.on = True
+        self.tries = 0
+        if self.real:
+            os.chmod(self.path, 0)
+            try:
+                with builtins.open(self.path, 'rb'):
+                    pass
+            except PermissionError:
+                return
+            pytest.skip('this system lets the file be read all the same')
+
+    def end(self) -> None:
+        self.on = False
+        if self.real:
+            os.chmod(self.path, 0o600)
+        self.now += 2.0
+
+
+@pytest.fixture(params=['made up', 'by the system'])
+def refusal(request:pytest.FixtureRequest, log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> Iterator[Refusal]:
+    r = Refusal(log.path, request.param == 'by the system', monkeypatch)
+    yield r
+    if r.on:
+        r.end()
+
+
+def seen(dlg:TastingDialog) -> tuple[Any, ...]:
+    """What the dialog shows of the log, and what is typed."""
+    return (dlg.roasts.item(0).text(), dlg.earlier.full, dlg.last.text(), dlg.editing, dlg.save_button.text(), # type: ignore[union-attr]
+        [(b.isHidden(), b.isEnabled()) for b in (dlg.older_button, dlg.correct_button, dlg.remove_button)],
+        [f.text() for f in dlg.fields.values()], dlg.notes.text())
+
+
+def corrected(dlg:TastingDialog) -> Any:
+    """The id of the tasting being corrected, None if none is."""
+    return dlg.editing.get('id') if dlg.editing is not None else None
+
+
+def says_it_cannot_be_read(dlg:TastingDialog) -> bool:
+    return 'cannot be read just now' in dlg.message.text() and 'no longer' not in dlg.message.text()
+
+
+def test_remove_while_the_log_cannot_be_read_leaves_everything(opened:Any, log:TastingLog, refusal:Refusal) -> None:
+    first, second = log.add(brew()), log.add(brew(method='Pour-over'))
+    dlg = opened()
+    before, held = seen(dlg), raw(log)
+    refusal.start()
+    dlg.remove_button.acted.emit()
+    assert says_it_cannot_be_read(dlg) and seen(dlg) == before and dlg.saved_stub == [] and dlg.aw_stub.messages == []
+    refusal.end()
+    assert raw(log) == held
+    dlg.remove_button.acted.emit() # and it works once the file can be read again
+    assert 'Removed: ' in dlg.message.text() and [e['id'] for e in log.entries()] == [first['id']] and second['id']
+
+
+def test_correct_while_the_log_cannot_be_read_leaves_everything(opened:Any, log:TastingLog, refusal:Refusal) -> None:
+    log.add(brew())
+    only = log.add(brew(method='Pour-over'))
+    dlg = opened()
+    before = seen(dlg)
+    refusal.start()
+    dlg.correct_button.click()
+    assert says_it_cannot_be_read(dlg) and seen(dlg) == before and corrected(dlg) is None
+    refusal.end()
+    dlg.correct_button.click()
+    assert corrected(dlg) == only['id']
+
+
+def test_a_running_correction_outlasts_a_log_that_cannot_be_read(opened:Any, log:TastingLog, refusal:Refusal) -> None:
+    first = log.add(brew(dose_g=81.0))
+    dlg = opened()
+    dlg.start_correction()
+    dlg.fields['dose_g'].setText('18')
+    before = seen(dlg)
+    refusal.start()
+    dlg.remove_button.acted.emit()
+    assert says_it_cannot_be_read(dlg) and seen(dlg) == before
+    dlg.message.setText('')
+    dlg.correct_button.click()
+    assert says_it_cannot_be_read(dlg) and seen(dlg) == before # what was typed too
+    refusal.end()
+    dlg.save()
+    assert [(e['dose_g'], e.get('replaces')) for e in log.entries()] == [(18.0, first['id'])] # corrected, and not there twice
+
+
+@pytest.mark.parametrize('correcting', [True, False])
+def test_save_while_the_log_cannot_be_read_keeps_what_was_typed(opened:Any, log:TastingLog, refusal:Refusal, correcting:bool) -> None:
+    log.add(brew(dose_g=81.0))
+    dlg = opened()
+    if correcting:
+        dlg.start_correction()
+    dlg.fields['dose_g'].setText('18')
+    before, held = seen(dlg), raw(log)
+    refusal.start()
+    for _ in range(2): # a second Save makes no second tasting either
+        dlg.save()
+        assert says_it_cannot_be_read(dlg) and seen(dlg) == before and dlg.result() == 0 and dlg.saved_stub == []
+    refusal.end()
+    assert raw(log) == held
+    dlg.save()
+    assert dlg.result() == 1 and [e['dose_g'] for e in log.entries()] == ([18.0] if correcting else [81.0, 18.0])
+
+
+def test_a_log_that_cannot_be_read_is_tried_once_for_all_that_is_shown(opened:Any, log:TastingLog, refusal:Refusal,
+        monkeypatch:pytest.MonkeyPatch) -> None:
+    # it was tried once for every roast listed: 47 times on the window's thread, however long each refusal took
+    roasts = [{'name': f'{n} Made Up Bean', 'bean': 'Made Up Bean', 'date': '2026-12-01', 'weight_in_g': 1200.0} for n in range(40, 0, -1)]
+    monkeypatch.setitem(globals(), 'ROASTS', roasts)
+    log.add(brew(roast='40 Made Up Bean'))
+    refusal.start()
+    dlg = opened()
+    assert refusal.tries == 1
+    dlg.roasts.setCurrentRow(1)
+    dlg.roasts.setCurrentRow(0)
+    assert refusal.tries == 1
+    assert dlg.correct_button.isHidden() is False # and what was read before stays listed
+    refusal.now += 2.0
+    tools = RoastTools(None, SimpleNamespace(tastings=log, history=SimpleNamespace(roasts=lambda: roasts))) # type: ignore[arg-type] # stand-ins
+    refusal.tries = 0
+    assert len(tools.list_roasts(limit=40)) == 40 and refusal.tries == 1 # the agent's list too
+    refusal.end()
+    refusal.tries = 0
+    assert len(log.entries()) == 1 and not log.refused() and refusal.tries == 1 # soon after, it is read again
+
+
+def test_a_log_never_read_is_not_said_to_be_empty(opened:Any, log:TastingLog, refusal:Refusal) -> None:
+    TastingLog(log.path).add(brew()) # there before this start of the program
+    refusal.start()
+    dlg = opened()
+    assert 'could not be read' in dlg.message.text() and 'No earlier' not in dlg.last.text()
+    tools = RoastTools(None, SimpleNamespace(tastings=log, history=SimpleNamespace(roasts=lambda: ROASTS))) # type: ignore[arg-type] # stand-ins
+    assert 'cannot be read' in tools.list_tastings()[0]['error'] and 'cannot be read' in tools.list_roasts()[0]['tastings'][0]['error']
+    refusal.end()
+    assert 'could not be read' not in opened().message.text() and tools.list_tastings()[0]['method'] == 'Espresso'
+    assert 'tastings' not in tools.list_roasts()[1] # a roast without one
+
+
+@pytest.mark.parametrize('correcting', [True, False])
+def test_a_change_that_cannot_be_read_back_just_then_is_not_made_twice(opened:Any, log:TastingLog, refusal:Refusal, correcting:bool,
+        monkeypatch:pytest.MonkeyPatch) -> None:
+    # a sync takes a file as soon as it is written to: the line is in the file, and only the check has to wait
+    log.add(brew(dose_g=81.0))
+    dlg = opened()
+    real = TastingLog.write
+    def taken(self:TastingLog, line:dict[str, Any]) -> None:
+        real(self, line)
+        refusal.start()
+    monkeypatch.setattr(TastingLog, 'write', taken)
+    if correcting:
+        dlg.start_correction()
+        dlg.fields['dose_g'].setText('18')
+        dlg.save()
+        assert dlg.result() == 1
+    else:
+        dlg.remove_button.acted.emit()
+        assert 'Removed (not checked' in dlg.message.text() and dlg.earlier.isHidden()
+    assert len(dlg.saved_stub) == 1 and 'not checked' in dlg.aw_stub.messages[0]
+    expected = [18.0] if correcting else []
+    assert [e['dose_g'] for e in log.entries()] == expected # listed as it was written
+    refusal.end()
+    assert [e['dose_g'] for e in log.entries()] == expected and not log.refused()
+
+
+def test_a_log_read_in_part_or_whose_folder_is_away_is_not_an_empty_one(log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
+    kept = log.add(brew())
+    monkeypatch.setattr(tasting_log, 'REFUSED_S', 0.0, raising=False)
+    folder = Path(log.path).parent
+    away = folder.with_name(folder.name + '-away')
+    assert len(log.entries()) == 1
+    folder.rename(away) # the synced drive is not there
+    try:
+        assert [e['id'] for e in log.entries()] == [kept['id']] and log.refused()
+        for change in (lambda: log.remove(kept['id']), lambda: log.replace(kept['id'], brew()), lambda: log.add(brew())):
+            with pytest.raises(tasting_log.LogRefused):
+                change()
+        assert not folder.exists() # and no second log was started where it was
+    finally:
+        away.rename(folder)
+    assert not log.refused()
+    class Broken:
+        def __enter__(self) -> Any:
+            return iter(self.rows())
+        def __exit__(self, *_:Any) -> None:
+            pass
+        @staticmethod
+        def rows() -> Iterator[str]:
+            yield '{"id": "other"}'
+            raise OSError(5, 'made up: the drive went away')
+    log.read_key = None
+    monkeypatch.setattr(tasting_log, 'open', lambda *_, **__: Broken(), raising=False)
+    assert [e['id'] for e in log.entries()] == [kept['id']] and log.refused()
+    monkeypatch.delattr(tasting_log, 'open')
+    os.remove(log.path)
+    assert log.entries() == [] and not log.refused() # the folder is there, the file is not (no wait: REFUSED_S is 0): an empty log
+
+
+def test_a_tasting_whose_line_was_doubled_is_answered_and_not_copied(opened:Any, log:TastingLog) -> None:
+    log.add(brew())
+    dlg = opened()
+    correcting = opened()
+    correcting.start_correction()
+    Path(log.path).write_bytes(raw(log) * 2) # by hand, or by a sync
+    dlg.remove_button.acted.emit()
+    assert 'more than once' in dlg.message.text() and not dlg.remove_button.isEnabled()
+    dlg.message.setText('')
+    dlg.start_correction()
+    assert 'more than once' in dlg.message.text() and corrected(dlg) is None
+    correcting.fields['dose_g'].setText('19')
+    for _ in range(2):
+        correcting.save()
+        assert 'more than once' in correcting.message.text() and correcting.editing is not None and correcting.result() == 0
+    assert correcting.fields['dose_g'].text() == '19' and len(lines(log)) == 2
+
+
+def test_after_a_tasting_has_gone_a_quick_second_tap_corrects_no_other(opened:Any, log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(tasting_log, 'time', SimpleNamespace(monotonic=lambda: clock[0]), raising=False)
+    first, second = log.add(brew()), log.add(brew(method='Pour-over'))
+    dlg = opened()
+    TastingLog(log.path).remove(second['id']) # on another computer
+    dlg.correct_button.click()
+    assert 'no longer in the log' in dlg.message.text() and 'Save now' not in dlg.message.text() and 'Espresso' in dlg.earlier.full
+    clock[0] += 0.3
+    dlg.correct_button.click() # the second tap of two
+    assert corrected(dlg) is None and 'no longer in the log' in dlg.message.text()
+    clock[0] += 1.0
+    dlg.correct_button.click() # meant for the one now shown
+    assert corrected(dlg) == first['id']
+    TastingLog(log.path).remove(first['id'])
+    dlg.remove_button.acted.emit() # its correction is over, and the message says what Save does then
+    assert corrected(dlg) is None and 'no longer in the log' in dlg.message.text() and 'Save now logs' in dlg.message.text()
+
+
+# ---- from the second look at those fixes (2026-12-28): three ways left to a second copy of a tasting
+
+class Clock:
+    """The clock of the module, in a test's hand."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch:pytest.MonkeyPatch) -> Clock:
+    c = Clock()
+    monkeypatch.setattr(tasting_log, 'time', c)
+    return c
+
+
+def doses(log:TastingLog) -> list[Any]:
+    """The doses of the tastings that are in the file, read afresh."""
+    return [e.get('dose_g') for e in TastingLog(log.path).entries()]
+
+
+@pytest.mark.parametrize('correcting', [True, False])
+@pytest.mark.parametrize('button', ['remove', 'correct', 'save'])
+def test_a_log_missing_for_a_moment_is_not_an_empty_one(opened:Any, log:TastingLog, clock:Clock, button:str, correcting:bool) -> None:
+    # a sync that puts a new version in place may delete the old file first
+    log.add(brew(dose_g=81.0))
+    dlg = opened()
+    if correcting:
+        dlg.start_correction()
+    dlg.fields['dose_g'].setText('18')
+    tap = {'remove': dlg.remove_button.acted.emit, 'correct': dlg.correct_button.click, 'save': dlg.save}[button]
+    before, held = seen(dlg), raw(log)
+    away = Path(log.path).with_suffix('.away')
+    os.rename(log.path, away)
+    for _ in range(2):
+        tap()
+        assert says_it_cannot_be_read(dlg) and seen(dlg) == before and dlg.result() == 0 and dlg.saved_stub == []
+        assert button != 'save' or 'Not saved' in dlg.message.text()
+        clock.now += 0.4
+    assert not Path(log.path).exists() # and no new file was started, for the sync to replace
+    os.rename(away, log.path)
+    clock.now += 1.0
+    assert raw(log) == held
+    dlg.save()
+    assert dlg.result() == 1 and doses(log) == ([18.0] if correcting else [81.0, 18.0])
+
+
+def test_a_log_still_missing_after_a_second_is_gone_and_a_new_one_is_started(opened:Any, log:TastingLog, clock:Clock) -> None:
+    log.add(brew(dose_g=81.0))
+    dlg = opened()
+    dlg.fields['dose_g'].setText('18')
+    os.remove(log.path)
+    dlg.save()
+    assert 'Not saved' in dlg.message.text() and dlg.result() == 0 and not Path(log.path).exists()
+    clock.now += 1.1
+    dlg.save()
+    assert dlg.result() == 1 and doses(log) == [18.0]
+
+
+@pytest.mark.usefixtures('clock')
+def test_the_first_tasting_ever_is_saved_at_once(opened:Any, log:TastingLog) -> None:
+    dlg = opened()
+    assert not Path(log.path).exists() and dlg.message.text() == ''
+    dlg.fields['dose_g'].setText('18')
+    dlg.save()
+    assert dlg.result() == 1 and doses(log) == [18.0]
+
+
+def test_a_correction_beside_another_computers_line_is_made_once(opened:Any, log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
+    log.add(brew(dose_g=81.0))
+    dlg = opened()
+    dlg.start_correction()
+    dlg.fields['dose_g'].setText('18')
+    real = TastingLog.write
+    def beside(self:TastingLog, line:dict[str, Any]) -> None: # it arrives between the reading and the writing
+        with open(self.path, 'a', encoding='utf-8') as f:
+            f.write(json.dumps({**brew(dose_g=30.0), 'id': 'other'}) + '\n')
+        real(self, line)
+    monkeypatch.setattr(TastingLog, 'write', beside)
+    dlg.save()
+    assert dlg.result() == 1 and doses(log) == [18.0, 30.0]
+    assert len(dlg.saved_stub) == 1 and 'Tasting corrected: ' in dlg.aw_stub.messages[0]
+
+
+def test_a_quick_second_tap_on_save_logs_no_copy_of_a_tasting_corrected_elsewhere(opened:Any, log:TastingLog, clock:Clock) -> None:
+    only = log.add(brew(dose_g=81.0))
+    dlg = opened()
+    dlg.start_correction()
+    dlg.fields['dose_g'].setText('18')
+    TastingLog(log.path).replace(only['id'], brew(dose_g=18.5)) # on another computer
+    dlg.save()
+    said = dlg.message.text()
+    assert 'Save now logs' in said
+    clock.now += 0.3
+    dlg.save() # the second tap of two
+    dlg.remove_button.acted.emit() # nor does Remove take the one that came in its place
+    assert dlg.result() == 0 and dlg.message.text() == said and doses(log) == [18.5]
+    assert dlg.fields['dose_g'].text() == '18' # what was typed is kept
+    clock.now += 1.0
+    dlg.save() # once it could be read
+    assert dlg.result() == 1 and doses(log) == [18.5, 18.0]
