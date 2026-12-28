@@ -4,7 +4,7 @@ import os
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PyQt6.QtCore import QRect
+from PyQt6.QtCore import QCoreApplication, QRect
 from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QVBoxLayout
 
 from artisanlib.window_fit import fit, install, placed
@@ -13,7 +13,7 @@ SCREEN = QRect(0, 0, 1254, 665) # a 3840x2160 laptop screen at 175 %, less the t
 
 
 def application() -> QApplication:
-    app = QApplication.instance()
+    app:QCoreApplication|None = QApplication.instance()
     return app if isinstance(app, QApplication) else QApplication([])
 
 
