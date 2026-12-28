@@ -688,9 +688,12 @@ class Driver:
             import re
             rows = [' '.join(re.sub(r'<[^>]+>', ' ', row).split()) for row in queue.split('</tr>') if '<td' in row]
             self.record('actions', rows=rows)
-            self.check(len(rows) >= 3 and rows[0].startswith(('● DRUM 40', 'A DRUM 40')) and any('DRUM 45' in r for r in rows)
-                and any('FAN 60' in r for r in rows),
+            self.check(bool(rows) and rows[0] == 'WHO WHAT WHEN', f'the list of what is to do has its columns named ({rows[:1]})')
+            moves = rows[1:]
+            self.check(len(moves) >= 3 and moves[0].startswith(('● DRUM 40', 'A DRUM 40')) and any('DRUM 45' in r for r in moves)
+                and any('FAN 60' in r for r in moves),
                 f'what is to do is a list of bullets under the guide, a move a row by its one name ({rows})')
+            self.check(any('COOLING FAN ON' in r for r in moves), f'the cooling fan is in the list of what is to do, before the DROP ({rows})')
             second = self.panel('assist_second')
             self.check(second.isVisible() and not second.isEnabled(), 'the 2ND CRACK button is there, and takes no tap before first crack')
 
