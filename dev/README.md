@@ -276,6 +276,13 @@ Run `setup-roast-archive.ps1` once. After that, every save and tasting copies ne
 - View → *Sync roast archive now* syncs on demand.
 - Configured with QSettings `RoastArchive/repo`, or `ARTISAN_ROAST_ARCHIVE`.
 
+## Warm-up is not roast time
+
+A roast's times are counted from CHARGE: the marks, the development, the plan's targets. The time between START and CHARGE is the drum warming up.
+- **On screen:** until CHARGE the timer (which counts since START and starts again at CHARGE) has `WARM-UP · not roast time` beside it.
+- **In the file:** of the readings before CHARGE the last 2 minutes are written (`warmup.py`, as the profile is saved); a line in the roast's notes says how long the warm-up was and what ET and BT were at CHARGE (`[warm-up] 58:10 before CHARGE, not roast time (the last 2:00 are kept) · at CHARGE: ET 195, BT 246`). What happened before that (the elements switched on at the start) is kept at the first reading.
+- A recording with no CHARGE, or with less warm-up than that, is written as it is.
+
 ## Updating the roaster build
 
 ```powershell

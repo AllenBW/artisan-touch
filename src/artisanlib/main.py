@@ -17511,6 +17511,16 @@ class ApplicationWindow(QMainWindow):
                 _, _, exc_tb = sys.exc_info()
                 self.qmc.adderror((QApplication.translate('Error Message', 'Exception:') + ' getProfile(): {0}').format(str(ex)),getattr(exc_tb, 'tb_lineno', '?'))
 
+            # the warm-up before CHARGE is not the roast: of a long one only the last minutes are written, and a line
+            # in the notes says how long it was (before the hash, which is over what is written)
+            try:
+                from artisanlib import warmup
+                left_out = warmup.trim(cast(dict[str,Any], profile))
+                if left_out:
+                    _log.info('warm-up: %s readings before CHARGE left out of the profile', left_out)
+            except Exception as ex: # pylint: disable=broad-except
+                _log.exception(ex)
+
             if generate_hash:
                 # set sync_record_hash if any
                 sync_record_hash = plus_controller.updateSyncRecordHashAndSync()

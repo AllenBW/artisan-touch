@@ -1202,6 +1202,10 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
             self.time_left_label.setText(text)
         # what the time is counted to: a bare '(−9:03)' beside the timer was one more number to work out
         caption = ('past DROP' if over else 'to DROP') if text else ''
+        # recording, no CHARGE yet: the timer counts since START, which is the drum warming up and no time of the roast
+        # (it starts again at CHARGE). Said beside it, so that it is not read as one
+        if not text and t is None and self.aw.qmc.flagstart:
+            caption = 'WARM-UP · not roast time'
         if self.time_left_placed != (caption, self.time_left_label.width()):
             self.time_left_placed = (caption, self.time_left_label.width())
             self.time_left_caption.setText(caption)
