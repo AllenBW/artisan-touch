@@ -76,6 +76,8 @@ try {
     $build = git -C $repo log -1 --format='%h of %cd' --date=format:'%Y-%m-%d %H:%M'
     $logs = if ($NoLog) { 'off' } else { 'on' }
     $env:ARTISAN_BUILD_INFO = "Build $build, interaction log and MODBUS trace $logs, screen recording $recording"
+    # the launcher (launch.ps1) found a newer pushed build that was not installed
+    if ($env:ARTISAN_UPDATE_NOTE) { $env:ARTISAN_BUILD_INFO += "; $env:ARTISAN_UPDATE_NOTE" }
 } catch { $env:ARTISAN_BUILD_INFO = '' }
 
 Push-Location (Join-Path $repo 'src')
