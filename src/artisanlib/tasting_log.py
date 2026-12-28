@@ -80,20 +80,32 @@ def days_off_roast(roast_date:str, when:datetime.date) -> int|None:
         return None
 
 
+class LogDamaged(OSError):
+    """After a correction or a removal was written, the log did not read back as it should."""
+
+
 class TastingLog:
     """Thread-safe, append-only JSON-lines log of tastings."""
 
     def __init__(self, path:str) -> None:
         self.path = path
         self.lock = threading.Lock()
+        # the tastings as last read, with the file's size and time then: the dialog asks for them once for every roast
+        # it lists, and the file is read once for all of that (call with the lock held)
+        self.read_key:tuple[int, int]|None = None
+        self.read_entries:list[dict[str, Any]] = []
 
-    # every line of the file that can be read, as written (call with the lock held)
+    # Every line of the file that can be read, as written (call with the lock held). What cannot be read is skipped
+    # and stays in the file as it is: a line that is no JSON object (half-written, glued to another, nested too
+    # deep), and bytes that are not UTF-8 (a line cut inside a character, a file saved in another encoding), which
+    # are read as marks and not refused. A mark at the file's start (an editor's 'UTF-8 with BOM') is no part of
+    # the first line
     def lines(self) -> list[dict[str, Any]]:
         out:list[dict[str, Any]] = []
         if not self.path or not os.path.isfile(self.path):
             return out
         try:
-            with open(self.path, encoding='utf-8') as f:
+            with open(self.path, encoding='utf-8-sig', errors='replace') as f:
                 for raw in f:
                     line = raw.strip()
                     if not line:
@@ -102,47 +114,88 @@ class TastingLog:
                         e = json.loads(line)
                         if isinstance(e, dict):
                             out.append(e)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         _log.debug('tasting log: skipped an unreadable line')
         except OSError as e:
             _log.debug(e)
         return out
 
-    # the tastings as they stand, oldest first: a correction in the place of the tasting it corrects, a tasting
-    # taken out left out
+    # The tastings as they stand, oldest first: a correction in the place of the tasting it corrects, a tasting
+    # taken out left out. In one pass, whatever the number of corrections: a place is found by its id, not looked for
+    # (of two tastings with one id, a line copied by hand, the first that is still there is meant, as it always was)
     @staticmethod
     def resolved(lines:list[dict[str, Any]]) -> list[dict[str, Any]]:
-        out:list[dict[str, Any]] = []
+        slots:list[dict[str, Any]|None] = []
+        places:dict[str, list[int]] = {} # id -> where the tastings with it are, first to last (popped from the front)
         def place(entry_id:Any) -> int:
+            at = places.get(entry_id) if isinstance(entry_id, str) and entry_id else None
+            return at[0] if at else -1
+        def leave(entry_id:str, i:int) -> None:
+            at = places[entry_id]
+            at.remove(i) # the first of them: one step
+            if not at:
+                del places[entry_id]
+        def enter(e:dict[str, Any], i:int) -> None:
+            entry_id = e.get('id')
             if isinstance(entry_id, str) and entry_id:
-                for i, e in enumerate(out):
-                    if e.get('id') == entry_id:
-                        return i
-            return -1
+                at = places.setdefault(entry_id, [])
+                at.append(i)
+                if len(at) > 1 and at[-2] > i:
+                    at.sort()
         for e in lines:
             if 'removes' in e:
                 i = place(e.get('removes'))
                 if i >= 0:
-                    del out[i]
+                    leave(e['removes'], i)
+                    slots[i] = None
             elif 'replaces' in e:
                 i = place(e.get('replaces'))
                 if i >= 0:
-                    out[i] = e
+                    leave(e['replaces'], i)
+                    slots[i] = e
+                    enter(e, i)
                 else: # the tasting it corrects is not in the file (any more): what was tasted is still listed
-                    out.append(e)
+                    slots.append(e)
+                    enter(e, len(slots) - 1)
             else:
-                out.append(e)
-        return out
+                slots.append(e)
+                enter(e, len(slots) - 1)
+        return [e for e in slots if e is not None]
 
+    # call with the lock held. The file is read again only when its size or its time has changed
+    def current(self) -> list[dict[str, Any]]:
+        try:
+            st = os.stat(self.path)
+            key:tuple[int, int]|None = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            key = None
+        if key is None or key != self.read_key:
+            self.read_entries = self.resolved(self.lines())
+            self.read_key = key
+        return self.read_entries
+
+    # each caller has the tastings to itself: what it does to them changes nothing for the next
     def entries(self) -> list[dict[str, Any]]:
         with self.lock:
-            return self.resolved(self.lines())
+            return [dict(e) for e in self.current()]
 
-    # call with the lock held
+    # Call with the lock held. A file that does not end with a line end (saved so by an editor, or with a
+    # half-written last line) gets one first: the new line was glued to the last one otherwise, and neither could
+    # be read (a removal then hid the last tasting and not the one it named)
     def write(self, line:dict[str, Any]) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        ended = True
+        try:
+            with open(self.path, 'rb') as f:
+                f.seek(0, os.SEEK_END)
+                if f.tell() > 0:
+                    f.seek(-1, os.SEEK_END)
+                    ended = f.read(1) == b'\n'
+        except FileNotFoundError:
+            pass
         with open(self.path, 'a', encoding='utf-8') as f:
-            f.write(json.dumps(line, ensure_ascii=False) + '\n')
+            f.write(('' if ended else '\n') + json.dumps(line, ensure_ascii=False) + '\n')
+        self.read_key = None
 
     @staticmethod
     def now() -> str:
@@ -156,36 +209,64 @@ class TastingLog:
             self.write(e)
         return e
 
+    # Call with the lock held. The one tasting with that id as it now stands, and where it is among them; None if
+    # there is none, or more than one (a line copied by hand: which of them is meant cannot be told, so neither is
+    # changed)
+    def only(self, entry_id:str) -> tuple[int, dict[str, Any]]|None:
+        found = [(i, e) for i, e in enumerate(self.current()) if e.get('id') == entry_id] if entry_id else []
+        return found[0] if len(found) == 1 else None
+
+    # Call with the lock held, after a correction or a removal was written: the log, read again, is what it was but
+    # for that one tasting. If it is not (the line did not arrive whole, or the file was changed under it), that is
+    # said and not passed over: 'Removed' is never said of a tasting while another one went
+    def check(self, expected:list[dict[str, Any]]) -> None:
+        def text(entries:list[dict[str, Any]]) -> list[str]: # as written: a value that is not equal to itself (NaN) is the same value
+            return [json.dumps(e, sort_keys=True, default=str) for e in entries]
+        if text(self.current()) != text(expected):
+            raise LogDamaged('Check the tasting log: after writing to it, it does not read back as it should. Nothing was erased ('
+                + os.path.basename(self.path) + ').')
+
     # The tasting with that id as it should have been saved: a new line that is read in its place. When it was
     # tasted ('recorded') and who logged it ('source') stay; 'corrected' is when it was put right.
-    # None, and nothing written, if there is no such tasting (any more)
+    # None, and nothing written, if there is no such tasting (any more), or more than one with that id
     def replace(self, entry_id:str, entry:dict[str, Any]) -> dict[str, Any]|None:
-        if not entry_id:
-            return None
         e = {k: v for k, v in entry.items() if v not in (None, '', []) and k not in {'id', 'replaces', 'removes', 'recorded', 'corrected'}}
         with self.lock:
-            old = next((x for x in self.resolved(self.lines()) if x.get('id') == entry_id), None)
-            if old is None:
+            found = self.only(entry_id)
+            if found is None:
                 return None
+            at, old = found
             e['id'] = uuid.uuid4().hex[:12]
             e['replaces'] = entry_id
             e['recorded'] = old.get('recorded') or self.now()
             if old.get('source') and 'source' not in e:
                 e['source'] = old['source']
             e['corrected'] = self.now()
+            expected = list(self.current())
+            expected[at] = e
             self.write(e)
-        return e
+            self.check(expected)
+        return dict(e)
 
     # The tasting with that id is no longer listed (its line stays in the file, with a line after it that says so).
-    # False, and nothing written, if there is no such tasting (any more)
+    # False, and nothing written, if there is no such tasting (any more), or more than one with that id
     def remove(self, entry_id:str) -> bool:
-        if not entry_id:
-            return False
         with self.lock:
-            if not any(x.get('id') == entry_id for x in self.resolved(self.lines())):
+            found = self.only(entry_id)
+            if found is None:
                 return False
+            expected = list(self.current())
+            del expected[found[0]]
             self.write({'removes': entry_id, 'recorded': self.now()})
+            self.check(expected)
         return True
+
+    # how many tastings as they now stand have that id (more than one: a line copied by hand)
+    def count(self, entry_id:Any) -> int:
+        if not isinstance(entry_id, str) or not entry_id:
+            return 0
+        with self.lock:
+            return sum(1 for e in self.current() if e.get('id') == entry_id)
 
     # newest first
     def query(self, roast:str = '', bean:str = '', method:str = '', limit:int = 50) -> list[dict[str, Any]]:
@@ -572,13 +653,14 @@ class TastingDialog(QDialog):
         self.earlier_at = max(0, min(at, n - 1))
         for w in (self.earlier, self.correct_button, self.remove_button):
             w.setVisible(n > 0)
-        self.older_button.setVisible(n > 1)
+        self.older_button.setVisible(n > 1 and self.editing is None) # while one is corrected, it is the one shown
         e = self.shown_earlier()
         if e is not None:
             self.earlier.set_full(f'Tasted before ({self.earlier_at + 1} of {n}): {describe(e)}')
-            has_id = isinstance(e.get('id'), str) and bool(e.get('id')) # a line written by hand may have none: it is shown only
-            self.correct_button.setEnabled(has_id)
-            self.remove_button.setEnabled(has_id)
+            # a line written or copied by hand may have no id, or another line's: it is shown only
+            can_change = self.log.count(e.get('id')) == 1
+            self.correct_button.setEnabled(can_change)
+            self.remove_button.setEnabled(can_change)
         else:
             self.earlier.set_full('')
         self.balance_height()
@@ -599,6 +681,8 @@ class TastingDialog(QDialog):
         return self.earlier_entries[self.earlier_at] if 0 <= self.earlier_at < len(self.earlier_entries) else None
 
     def show_older(self) -> None:
+        if self.editing is not None: # the tasting shown stays the one the form corrects
+            return
         n = len(self.earlier_entries)
         self.update_earlier((self.earlier_at + 1) % n if n else 0) # after the oldest, the newest again
 
@@ -606,9 +690,10 @@ class TastingDialog(QDialog):
     # roast stays the one chosen: choosing another roast, or Close, leaves the tasting as it was
     def start_correction(self) -> None:
         e = self.shown_earlier()
-        if e is None or not e.get('id'):
+        if e is None or self.log.count(e.get('id')) != 1:
             return
         self.editing = e
+        self.older_button.setVisible(False) # the tasting shown above stays this one until the correction is over
         method = shown(e.get('method'))
         for b in self.method_group.buttons():
             if b.text() == method:
@@ -638,17 +723,22 @@ class TastingDialog(QDialog):
         self.editing = None
         self.edit_method = ''
         self.method_untouched = True
+        self.older_button.setVisible(len(self.earlier_entries) > 1)
         self.save_button.setText(QApplication.translate('Button', 'Save'))
 
     # held: the tasting shown is taken out of the log (its line stays in the file, see TastingLog.remove)
     def remove_shown(self) -> None:
         e = self.shown_earlier()
-        if e is None or not e.get('id'):
+        if e is None or self.log.count(e.get('id')) != 1:
             return
         try:
             removed = self.log.remove(str(e['id']))
         except OSError as err:
-            self.message.setText(f'Not removed: {err}')
+            self.message.setText(str(err) if isinstance(err, LogDamaged) else f'Not removed: {err}')
+            if self.editing is not None:
+                self.end_correction()
+            self.update_earlier(self.earlier_at) # what the log now holds, whatever that is
+            self.update_last()
             return
         if self.editing is not None and self.editing.get('id') == e.get('id'):
             self.end_correction() # what the form holds is a new tasting now
@@ -799,7 +889,10 @@ class TastingDialog(QDialog):
         try:
             saved = self.log.replace(str(self.editing.get('id', '')), e) if self.editing is not None else self.log.add(e)
         except OSError as err:
-            self.message.setText(f'Not saved: {err}')
+            self.message.setText(str(err) if isinstance(err, LogDamaged) else f'Not saved: {err}')
+            if isinstance(err, LogDamaged): # what the log now holds, whatever that is; the form keeps what was typed
+                self.end_correction()
+                self.update_earlier()
             return
         if saved is None: # taken out meanwhile (by an agent, or on another computer that shares the roast folder)
             self.end_correction()

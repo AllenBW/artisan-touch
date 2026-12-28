@@ -7,15 +7,18 @@ import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PyQt6.QtCore import QCoreApplication
+from PyQt6.QtCore import QCoreApplication, QEvent, QEventLoop, QPointF, Qt, QTimer
+from PyQt6.QtGui import QMouseEvent
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from artisanlib import tasting_log
+from artisanlib.hold_button import HOLD_MS
 from artisanlib.tasting_log import TastingDialog, TastingLog, describe
 
 ROASTS = [
@@ -376,3 +379,278 @@ def test_the_dialog_is_as_tall_with_the_buttons_of_a_tasting_as_with_its_line_al
     without = content_height()
     log.add(brew())
     assert abs(content_height() - without) <= 2
+
+
+# ---- a log that is damaged, in another encoding, or long (the blind review of this change, 2026-12-27)
+
+def raw(log:TastingLog) -> bytes:
+    return Path(log.path).read_bytes()
+
+
+def two_without_a_line_end(log:TastingLog) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Two tastings, and the file ends without a line end, as an editor may save it."""
+    first, second = log.add(brew()), log.add(brew(method='Pour-over'))
+    Path(log.path).write_bytes(raw(log).rstrip(b'\r\n'))
+    return first, second
+
+
+def test_a_new_tasting_is_not_glued_to_a_last_line_without_a_line_end(log:TastingLog) -> None:
+    first, second = two_without_a_line_end(log)
+    before = raw(log)
+    third = log.add(brew(method='Cupping'))
+    assert [e['id'] for e in log.entries()] == [first['id'], second['id'], third['id']]
+    assert raw(log).startswith(before) # nothing rewritten: only added to
+
+
+def test_a_removal_after_a_last_line_without_a_line_end_takes_out_the_tasting_named(log:TastingLog) -> None:
+    first, second = two_without_a_line_end(log)
+    assert log.remove(first['id']) is True
+    assert [e['id'] for e in log.entries()] == [second['id']]
+
+
+def test_a_correction_after_a_last_line_without_a_line_end_is_kept(log:TastingLog) -> None:
+    first, second = two_without_a_line_end(log)
+    fixed = log.replace(first['id'], brew(dose_g=19.0))
+    assert fixed is not None and [e['id'] for e in log.entries()] == [fixed['id'], second['id']]
+
+
+def test_a_half_written_last_line_does_not_swallow_what_is_written_next(log:TastingLog) -> None:
+    first = log.add(brew())
+    with open(log.path, 'ab') as f:
+        f.write(b'{"roast": "4 Sample Bean Washed 26-12-18_2000", "method": "Espr') # the computer went off here
+    before = raw(log)
+    second = log.add(brew(method='Cupping'))
+    assert [e['id'] for e in log.entries()] == [first['id'], second['id']] and raw(log).startswith(before)
+    assert log.remove(first['id']) is True and [e['id'] for e in log.entries()] == [second['id']]
+
+
+def test_an_empty_or_missing_log_gets_no_line_end_before_its_first_line(log:TastingLog) -> None:
+    log.add(brew())
+    assert not raw(log).startswith((b'\n', b'\r'))
+    Path(log.path).write_bytes(b'')
+    log.add(brew())
+    assert not raw(log).startswith((b'\n', b'\r')) and len(log.entries()) == 1
+
+
+def test_remove_in_the_dialog_takes_out_the_tasting_shown_when_the_log_has_no_last_line_end(opened:Any, log:TastingLog) -> None:
+    first, second = two_without_a_line_end(log)
+    dlg = opened()
+    dlg.show_older()
+    assert 'Espresso' in dlg.earlier.full # the first one
+    dlg.remove_button.acted.emit()
+    assert [e['id'] for e in log.entries()] == [second['id']] and dlg.message.text().startswith('Removed')
+    assert 'Tasted before (1 of 1)' in dlg.earlier.full and 'Pour-over' in dlg.earlier.full
+    assert first['id'] not in [e.get('id') for e in log.entries()]
+
+
+def test_a_change_that_does_not_read_back_is_said_not_claimed(opened:Any, log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
+    # whatever damages the file: Remove and Correct say what happened to the tasting shown, never 'Removed' for another
+    first, second = log.add(brew()), log.add(brew(method='Pour-over'))
+    def glued(self:TastingLog, line:dict[str, Any]) -> None: # as the build before wrote after a last line without a line end
+        Path(self.path).write_bytes(raw(self).rstrip(b'\r\n') + json.dumps(line).encode() + b'\n')
+    monkeypatch.setattr(TastingLog, 'write', glued)
+    with pytest.raises(OSError, match='read back'):
+        log.remove(first['id'])
+    monkeypatch.undo()
+    monkeypatch.setattr(tasting_log, 'QSettings', FakeSettings)
+    log2 = TastingLog(log.path)
+    kept = log2.add(brew())
+    assert log2.entries()[-1]['id'] == kept['id']
+    monkeypatch.setattr(TastingLog, 'write', glued)
+    dlg = opened()
+    dlg.show_older() # not the last line of the file: the glued line hides that one, and not the one shown
+    dlg.remove_button.acted.emit()
+    assert 'Removed' not in dlg.message.text() and 'read back' in dlg.message.text() and dlg.aw_stub.messages == []
+    monkeypatch.undo()
+    monkeypatch.setattr(tasting_log, 'QSettings', FakeSettings)
+    log.add(brew(method='Cupping')) # a whole line again
+    dlg = opened()
+    monkeypatch.setattr(TastingLog, 'write', glued)
+    dlg.show_older()
+    dlg.start_correction()
+    assert dlg.editing is not None
+    dlg.save()
+    assert 'read back' in dlg.message.text() and dlg.result() == 0 and dlg.editing is None
+    assert not any('corrected' in m.lower() for m in dlg.aw_stub.messages) and second['id']
+
+
+def test_two_tastings_with_one_id_are_shown_but_neither_is_changed(opened:Any, log:TastingLog) -> None:
+    # a line copied by hand: which of the two a correction or a removal would mean cannot be told
+    with open(log.path, 'w', encoding='utf-8') as f:
+        f.write(json.dumps({**brew(), 'id': 'same'}) + '\n' + json.dumps({**brew(method='Pour-over'), 'id': 'same'}) + '\n')
+    assert log.remove('same') is False and log.replace('same', brew()) is None and len(log.entries()) == 2
+    dlg = opened()
+    assert 'Tasted before (1 of 2)' in dlg.earlier.full and not dlg.correct_button.isEnabled() and not dlg.remove_button.isEnabled()
+    dlg.remove_button.acted.emit()
+    dlg.start_correction()
+    assert len(log.entries()) == 2 and dlg.editing is None
+
+
+@pytest.mark.parametrize('damage', ['cut inside a character', 'windows-1252', 'utf-16', 'utf-8 with a mark at its start', 'very deep'])
+def test_a_log_that_is_not_all_utf8_opens_and_loses_nothing(opened:Any, log:TastingLog, damage:str) -> None:
+    good = log.add(brew(notes='crème'))
+    text = Path(log.path).read_text(encoding='utf-8')
+    expected = 1
+    if damage == 'cut inside a character':
+        Path(log.path).write_bytes(raw(log) + json.dumps({**brew(), 'id': 'cut', 'notes': 'café'}, ensure_ascii=False).encode()[:-3]) # inside the é
+    elif damage == 'windows-1252':
+        Path(log.path).write_bytes(text.encode('cp1252') + json.dumps({**brew(), 'id': 'plain'}).encode() + b'\n')
+        expected = 2 # both lines are read; the one with the é has a mark where it was
+    elif damage == 'utf-16':
+        Path(log.path).write_bytes(text.encode('utf-16'))
+        expected = 0 # nothing of it can be read; nothing of it is touched
+    elif damage == 'utf-8 with a mark at its start':
+        Path(log.path).write_bytes(b'\xef\xbb\xbf' + raw(log)) # as Notepad saves
+    else:
+        Path(log.path).write_bytes(raw(log) + b'[' * 200000 + b'\n')
+    before = raw(log)
+    assert len(log.entries()) == expected
+    if damage in {'cut inside a character', 'utf-8 with a mark at its start', 'very deep'}:
+        assert log.entries()[0]['id'] == good['id'] and log.entries()[0]['notes'] == 'crème'
+    dlg = opened() # the Tasting log button
+    dlg.show()
+    dlg.fields['dose_g'].setText('18')
+    dlg.save()
+    assert dlg.result() == 1 and len(log.entries()) == expected + 1 and log.entries()[-1]['dose_g'] == 18.0
+    assert raw(log).startswith(before) # nothing lost, nothing rewritten
+    if expected:
+        again = opened()
+        again.remove_button.acted.emit() # the newest: the one just saved
+        assert len(log.entries()) == expected and raw(log).startswith(before)
+
+
+def long_log(log:TastingLog, tastings:int, corrections:int) -> None:
+    rows = [{**brew(), 'roast': f'{i % 40 + 1} Made Up Bean', 'id': f'id{i}', 'recorded': '2026-01-01T10:00:00+00:00'} for i in range(tastings)]
+    rows += [{**brew(dose_g=19.0), 'roast': f'{i % 40 + 1} Made Up Bean', 'id': f'fix{i}', 'replaces': f'id{i * 3}'} for i in range(corrections)]
+    rows += [{'removes': f'id{i * 3 + 1}'} for i in range(corrections // 10)]
+    with open(log.path, 'w', encoding='utf-8') as f:
+        f.write(''.join(json.dumps(r) + '\n' for r in rows))
+
+
+def test_a_long_log_with_many_corrections_is_resolved_in_one_pass(log:TastingLog) -> None:
+    # 20,000 tastings and 5,000 corrections took the first version of this change seven seconds for each reading
+    long_log(log, 20000, 5000)
+    start = time.perf_counter()
+    entries = log.entries()
+    assert time.perf_counter() - start < 3.0
+    assert len(entries) == 20000 - 500 and entries[0]['id'] == 'fix0' and entries[2]['id'] == 'fix1'
+    assert [e['id'] for e in entries[:4]] == ['fix0', 'id2', 'fix1', 'id5'] # in the place of what they correct; id1 and id4 taken out
+
+
+def test_the_dialog_opens_on_a_long_log_in_the_time_it_takes_to_read_it_once(opened:Any, log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
+    # 5,000 tastings and 1,000 corrections: 13 s for the first version of this change, 1.3 s for the build before
+    long_log(log, 5000, 1000)
+    roasts = [{'name': f'{n} Made Up Bean', 'bean': 'Made Up Bean', 'date': '2026-12-01', 'weight_in_g': 1200.0} for n in range(60, 0, -1)]
+    reads:list[int] = []
+    real = TastingLog.lines
+    def counted(self:TastingLog) -> list[dict[str, Any]]:
+        reads.append(1)
+        return real(self)
+    monkeypatch.setattr(TastingLog, 'lines', counted)
+    saved = list(ROASTS)
+    ROASTS[:] = roasts
+    try:
+        start = time.perf_counter()
+        dlg = opened()
+        dlg.show()
+        application().processEvents()
+        took = time.perf_counter() - start
+    finally:
+        ROASTS[:] = saved
+    assert len(reads) <= 2, f'the file was read {len(reads)} times to open the dialog' # once, however many roasts are listed
+    assert took < 2.0, f'{took:.1f} s'
+    assert '#40 ' in dlg.roasts.item(20).text() and 'tastings' in dlg.roasts.item(20).text()
+    dlg.close()
+
+
+def test_what_is_read_is_read_again_when_the_file_changes(log:TastingLog) -> None:
+    first = log.add(brew())
+    assert len(log.entries()) == 1 and len(log.entries()) == 1
+    with open(log.path, 'a', encoding='utf-8') as f: # by another program: an agent on another computer, a sync
+        f.write(json.dumps({**brew(), 'id': 'other'}) + '\n')
+    assert [e['id'] for e in log.entries()] == [first['id'], 'other']
+    log.entries()[0]['dose_g'] = 99.0 # what a caller does to what it was given changes nothing for the next
+    assert log.entries()[0]['dose_g'] == 18.0
+    os.remove(log.path)
+    assert log.entries() == []
+
+
+# ---- the dialog: Older while correcting, and the hold on Remove with a real press
+
+def test_while_correcting_the_tasting_shown_stays_the_one_corrected(opened:Any, log:TastingLog) -> None:
+    first, second = log.add(brew()), log.add(brew(method='Pour-over'))
+    dlg = opened()
+    assert not dlg.older_button.isHidden()
+    dlg.start_correction() # of the newest: the pour-over
+    assert dlg.older_button.isHidden() # nothing else can be shown above the form while it corrects this one
+    dlg.show_older()
+    assert 'Pour-over' in dlg.earlier.full and 'Tasted before (1 of 2)' in dlg.earlier.full
+    assert dlg.editing is not None and dlg.editing['id'] == second['id'] and 'shown above' in dlg.message.text()
+    dlg.fields['dose_g'].setText('17')
+    dlg.save()
+    now = {e['method']: e for e in log.entries()}
+    assert now['Pour-over']['dose_g'] == 17.0 and now['Espresso']['id'] == first['id'] and now['Espresso']['dose_g'] == 18.0
+
+
+def test_older_is_back_once_the_correction_is_over(opened:Any, log:TastingLog) -> None:
+    log.add(brew())
+    log.add(brew(method='Pour-over'))
+    dlg = opened()
+    dlg.start_correction()
+    dlg.remove_button.acted.emit() # the one being corrected is taken out
+    assert dlg.editing is None
+    log.add(brew(method='Cupping'))
+    dlg.update_earlier()
+    assert not dlg.older_button.isHidden()
+
+
+def mouse(widget:QWidget, kind:QEvent.Type) -> None:
+    """A press or a release of the left button in the middle of a widget, as the screen sends it."""
+    at = QPointF(widget.rect().center())
+    pressed = Qt.MouseButton.LeftButton if kind == QEvent.Type.MouseButtonPress else Qt.MouseButton.NoButton
+    QApplication.sendEvent(widget, QMouseEvent(kind, at, widget.mapToGlobal(at), Qt.MouseButton.LeftButton, pressed, Qt.KeyboardModifier.NoModifier))
+
+
+def wait(ms:int) -> None:
+    loop = QEventLoop()
+    QTimer.singleShot(ms, loop.quit)
+    loop.exec()
+
+
+def test_remove_needs_a_real_hold_a_tap_or_a_short_press_removes_nothing(opened:Any, log:TastingLog) -> None:
+    # with presses and releases as the screen sends them, not the button's signals: a Remove that acts on a tap fails here
+    log.add(brew())
+    log.add(brew(method='Pour-over'))
+    log.add(brew(method='Cupping'))
+    dlg = opened()
+    dlg.show()
+    application().processEvents()
+    button = dlg.remove_button
+    mouse(button, QEvent.Type.MouseButtonPress) # a tap
+    mouse(button, QEvent.Type.MouseButtonRelease)
+    application().processEvents()
+    assert len(log.entries()) == 3 and 'hold' in dlg.message.text().lower()
+    mouse(button, QEvent.Type.MouseButtonPress) # let go too early
+    wait(HOLD_MS // 3)
+    mouse(button, QEvent.Type.MouseButtonRelease)
+    wait(HOLD_MS) # and nothing happens later either
+    assert len(log.entries()) == 3
+    mouse(button, QEvent.Type.MouseButtonPress) # held, and held on: one tasting, not one after the other
+    wait(HOLD_MS * 3)
+    assert len(log.entries()) == 2
+    mouse(button, QEvent.Type.MouseButtonRelease)
+    application().processEvents()
+    assert [e['method'] for e in log.entries()] == ['Espresso', 'Pour-over'] and dlg.message.text().startswith('Removed')
+    dlg.close()
+
+
+def test_a_correction_is_of_the_day_it_was_tasted_and_is_not_what_the_next_tasting_starts_from(opened:Any, log:TastingLog) -> None:
+    with open(log.path, 'w', encoding='utf-8') as f: # tasted on the 20th, three days after the made-up roast... of the 18th: two
+        f.write(json.dumps({**brew(grinder='Old Grinder'), 'id': 'old1', 'recorded': '2026-12-20T10:00:00+00:00', 'days_off_roast': 2}) + '\n')
+    dlg = opened()
+    dlg.start_correction()
+    dlg.fields['dose_g'].setText('17')
+    dlg.save()
+    now = log.entries()[0]
+    assert now['recorded'] == '2026-12-20T10:00:00+00:00' and now['corrected'] != now['recorded'] and now['days_off_roast'] == 2
+    assert FakeSettings.values == {} # the method and the grinder remembered for the next tasting are not the corrected one's
