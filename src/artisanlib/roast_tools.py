@@ -211,8 +211,15 @@ class RoastTools:
     def tasting_summary(self, name:str) -> list[dict[str, Any]]:
         if self.assist is None:
             return []
-        return [{k: e.get(k) for k in ('method', 'grinder', 'grind', 'dose_g', 'yield_g', 'time_s', 'score', 'development',
+        rows = [{k: e.get(k) for k in ('method', 'grinder', 'grind', 'dose_g', 'yield_g', 'time_s', 'score', 'development',
             'descriptors', 'notes', 'days_off_roast') if e.get(k) not in (None, '', [])} for e in self.assist.tastings.for_roast(name)]
+        return rows or self.log_refused()
+
+    # said in the place of no tastings: a log that cannot be read just now is not an empty one
+    def log_refused(self) -> list[dict[str, Any]]:
+        if self.assist is not None and self.assist.tastings.refused():
+            return [{'error': 'the tasting log cannot be read just now; ask again in a moment'}]
+        return []
 
     def list_roasts(self, bean:str = '', min_weight_g:float = 0.0, max_weight_g:float = 0.0, limit:int = 20) -> list[dict[str, Any]]:
         if self.assist is None:
@@ -281,7 +288,7 @@ class RoastTools:
     def list_tastings(self, roast:str = '', bean:str = '', method:str = '', limit:int = 30) -> list[dict[str, Any]]:
         if self.assist is None:
             return []
-        return self.assist.tastings.query(roast=roast, bean=bean, method=method, limit=max(1, min(limit, 500)))
+        return self.assist.tastings.query(roast=roast, bean=bean, method=method, limit=max(1, min(limit, 500))) or self.log_refused()
 
     def add_tasting(self, roast:str, method:str, score:int = 0, development:str = '', grinder:str = '', grind:str = '',
             dose_g:float = 0.0, yield_g:float = 0.0, time_s:float = 0.0, descriptors:list[str]|None = None, notes:str = '') -> dict[str, Any]:

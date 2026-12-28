@@ -30,6 +30,7 @@
 import os
 import json
 import math
+import time
 import uuid
 import logging
 import datetime
@@ -58,6 +59,8 @@ DESCRIPTORS: Final[list[str]] = ['Sour', 'Bright', 'Sweet', 'Balanced', 'Bitter'
 NUMBER_FIELDS: Final[list[tuple[str, str]]] = [('grind', 'Grind'), ('dose_g', 'Dose g'), ('yield_g', 'Yield g'),
     ('time_s', 'Time s'), ('water_c', 'Water °C')]
 TEXT_FIELDS: Final[set[str]] = {'grind'} # of the number fields, those that may hold any text ('2.3.1', 'A5')
+REFUSED_S: Final[float] = 1.0 # a file that could not be read is not tried again for this long
+SETTLE_S: Final[float] = 1.0 # after another tasting took the place of the one tapped, Correct waits this long
 
 
 def mmss(seconds:float|None) -> str:
@@ -84,6 +87,13 @@ class LogDamaged(OSError):
     """After a correction or a removal was written, the log did not read back as it should."""
 
 
+class LogRefused(OSError):
+    """The log could not be read just now (held by another program, or its folder is away), so nothing was written."""
+
+    def __init__(self) -> None:
+        super().__init__('The tasting log cannot be read just now, so nothing was changed. Try again in a moment.')
+
+
 class TastingLog:
     """Thread-safe, append-only JSON-lines log of tastings."""
 
@@ -94,33 +104,26 @@ class TastingLog:
         # it lists, and the file is read once for all of that (call with the lock held)
         self.read_key:tuple[int, int]|None = None
         self.read_entries:list[dict[str, Any]] = []
-        self.read_failed = False # the last reading of the file ended in an error: it is not what the log holds
+        self.refused_at:float|None = None # when the last try to read the file failed; None if it was read
 
     # Every line of the file that can be read, as written (call with the lock held). What cannot be read is skipped
     # and stays in the file as it is: a line that is no JSON object (half-written, glued to another, nested too
     # deep), and bytes that are not UTF-8 (a line cut inside a character, a file saved in another encoding), which
     # are read as marks and not refused. A mark at the file's start (an editor's 'UTF-8 with BOM') is no part of
-    # the first line
+    # the first line. A file that cannot be read, or not to its end, is an OSError and never a shorter list
     def lines(self) -> list[dict[str, Any]]:
         out:list[dict[str, Any]] = []
-        self.read_failed = False
-        if not self.path or not os.path.isfile(self.path):
-            return out
-        try:
-            with open(self.path, encoding='utf-8-sig', errors='replace') as f:
-                for raw in f:
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    try:
-                        e = json.loads(line)
-                        if isinstance(e, dict):
-                            out.append(e)
-                    except (ValueError, RecursionError):
-                        _log.debug('tasting log: skipped an unreadable line')
-        except OSError as e: # held by another program for a moment, as a rule
-            self.read_failed = True
-            _log.debug(e)
+        with open(self.path, encoding='utf-8-sig', errors='replace') as f:
+            for raw in f:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                    if isinstance(e, dict):
+                        out.append(e)
+                except (ValueError, RecursionError):
+                    _log.debug('tasting log: skipped an unreadable line')
         return out
 
     # The tastings as they stand, oldest first: a correction in the place of the tasting it corrects, a tasting
@@ -165,18 +168,36 @@ class TastingLog:
                 enter(e, len(slots) - 1)
         return [e for e in slots if e is not None]
 
-    # call with the lock held. The file is read again only when its size or its time has changed, or when the last
-    # reading failed: a file that could not be read for a moment was listed as empty until it changed
+    # Call with the lock held. The file is read again only when its size or its time has changed. If it cannot be read
+    # (a sync or a virus scanner holds it, the synced drive is away), the tastings last read stay, refused_at says so,
+    # and it is tried again after REFUSED_S: the dialog asks once for every roast it lists, on the window's thread, and
+    # a refusal may be slow. Only a file that is not in its folder is an empty log
     def current(self) -> list[dict[str, Any]]:
+        if self.refused_at is not None and time.monotonic() - self.refused_at < REFUSED_S:
+            return self.read_entries
         try:
-            st = os.stat(self.path)
-            key:tuple[int, int]|None = (st.st_size, st.st_mtime_ns)
-        except OSError:
-            key = None
-        if key is None or key != self.read_key:
-            self.read_entries = self.resolved(self.lines())
-            self.read_key = None if self.read_failed else key
+            try:
+                st = os.stat(self.path)
+                key = (st.st_size, st.st_mtime_ns)
+                if key != self.read_key:
+                    self.read_entries = self.resolved(self.lines())
+                    self.read_key = key
+            except FileNotFoundError:
+                if not os.path.isdir(os.path.dirname(os.path.abspath(self.path))):
+                    raise
+                self.read_entries = []
+                self.read_key = None
+            self.refused_at = None
+        except OSError as e:
+            self.refused_at = time.monotonic()
+            _log.debug(e)
         return self.read_entries
+
+    # whether the log cannot be read just now: what is listed is then what was last read (nothing, if it never was)
+    def refused(self) -> bool:
+        with self.lock:
+            self.current()
+            return self.refused_at is not None
 
     # each caller has the tastings to itself: what it does to them changes nothing for the next
     def entries(self) -> list[dict[str, Any]]:
@@ -185,9 +206,13 @@ class TastingLog:
 
     # Call with the lock held. A file that does not end with a line end (saved so by an editor, or with a
     # half-written last line) gets one first: the new line was glued to the last one otherwise, and neither could
-    # be read (a removal then hid the last tasting and not the one it named)
+    # be read (a removal then hid the last tasting and not the one it named). LogRefused, and nothing written, if the
+    # file cannot be read
     def write(self, line:dict[str, Any]) -> None:
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        folder = Path(self.path).parent
+        if self.read_entries and not folder.is_dir():
+            raise LogRefused # the synced drive is away: no second log is started in its place
+        folder.mkdir(parents=True, exist_ok=True)
         ended = True
         try:
             with open(self.path, 'rb') as f:
@@ -197,9 +222,12 @@ class TastingLog:
                     ended = f.read(1) == b'\n'
         except FileNotFoundError:
             pass
+        except OSError as e:
+            raise LogRefused from e
         with open(self.path, 'a', encoding='utf-8') as f:
             f.write(('' if ended else '\n') + json.dumps(line, ensure_ascii=False) + '\n')
         self.read_key = None
+        self.refused_at = None
 
     @staticmethod
     def now() -> str:
@@ -211,22 +239,32 @@ class TastingLog:
         e.setdefault('recorded', self.now())
         with self.lock:
             self.write(e)
+            self.read_entries = [*self.read_entries, dict(e)] # listed even if the file cannot be read just after
         return e
 
     # Call with the lock held. The one tasting with that id as it now stands, and where it is among them; None if
     # there is none, or more than one (a line copied by hand: which of them is meant cannot be told, so neither is
-    # changed)
+    # changed). LogRefused if the log cannot be read: whether it is there is then not known
     def only(self, entry_id:str) -> tuple[int, dict[str, Any]]|None:
-        found = [(i, e) for i, e in enumerate(self.current()) if e.get('id') == entry_id] if entry_id else []
+        entries = self.current()
+        if self.refused_at is not None:
+            raise LogRefused
+        found = [(i, e) for i, e in enumerate(entries) if e.get('id') == entry_id] if entry_id else []
         return found[0] if len(found) == 1 else None
 
     # Call with the lock held, after a correction or a removal was written: the log, read again, is what it was but
     # for that one tasting. If it is not (the line did not arrive whole, or the file was changed under it), that is
-    # said and not passed over: 'Removed' is never said of a tasting while another one went
+    # said and not passed over: 'Removed' is never said of a tasting while another one went.
+    # If the log cannot be read just then (a sync takes a file as soon as it is written to), the change was still
+    # written: it counts, and is listed, or it would be made a second time. refused() then says it was not checked
     def check(self, expected:list[dict[str, Any]]) -> None:
         def text(entries:list[dict[str, Any]]) -> list[str]: # as written: a value that is not equal to itself (NaN) is the same value
             return [json.dumps(e, sort_keys=True, default=str) for e in entries]
-        if text(self.current()) != text(expected):
+        now = self.current()
+        if self.refused_at is not None:
+            self.read_entries = expected
+            return
+        if text(now) != text(expected):
             raise LogDamaged('Check the tasting log: after writing to it, it does not read back as it should. Nothing was erased ('
                 + os.path.basename(self.path) + ').')
 
@@ -246,7 +284,7 @@ class TastingLog:
             if old.get('source') and 'source' not in e:
                 e['source'] = old['source']
             e['corrected'] = self.now()
-            expected = list(self.current())
+            expected = list(self.read_entries)
             expected[at] = e
             self.write(e)
             self.check(expected)
@@ -259,7 +297,7 @@ class TastingLog:
             found = self.only(entry_id)
             if found is None:
                 return False
-            expected = list(self.current())
+            expected = list(self.read_entries)
             del expected[found[0]]
             self.write({'removes': entry_id, 'recorded': self.now()})
             self.check(expected)
@@ -436,6 +474,7 @@ class TastingDialog(QDialog):
         self.earlier_entries:list[dict[str, Any]] = [] # of the roast chosen, newest first
         self.earlier_at = 0 # the one shown
         self.editing:dict[str, Any]|None = None # the tasting being corrected: Save replaces it
+        self.moved_at:float|None = None # when the tasting shown was found gone, and the next took its place
 
         # method
         self.method_group = QButtonGroup(self)
@@ -690,26 +729,42 @@ class TastingDialog(QDialog):
         n = len(self.earlier_entries)
         self.update_earlier((self.earlier_at + 1) % n if n else 0) # after the oldest, the newest again
 
-    # Whether the tasting shown can no longer be corrected or taken out. If it has left the log since it was shown
-    # (taken out or corrected by an agent, or on another computer that shares the roast folder), that is said, and
-    # what the log now holds is shown: a tap or a hold is never left without an answer
+    # Whether the tasting shown cannot be corrected or taken out now, which is always said. If the log cannot be read,
+    # everything stays as it is. If the tasting has left the log since it was shown (on another computer that shares
+    # the roast folder, or by hand), what the log now holds is shown, and a correction of it is over
     def gone(self, e:dict[str, Any]) -> bool:
+        if self.log.refused():
+            self.message.setText(str(LogRefused()))
+            return True
         n = self.log.count(e.get('id'))
-        if n == 0 and e.get('id'):
+        if n == 1:
+            return False
+        if n > 1 or not e.get('id'): # a line copied or written by hand
+            self.message.setText('That tasting is in the log more than once, or has no id, so it cannot be changed here.')
+        else:
+            text = 'That tasting is no longer in the log: it was taken out or corrected elsewhere.'
             if self.editing is not None:
                 self.end_correction()
-            self.message.setText('That tasting is no longer in the log: it was taken out or corrected elsewhere.')
-            item = self.roasts.currentItem()
-            r = self.roast()
-            if item is not None and r is not None:
-                item.setText(self.roast_text(r))
-            self.update_earlier(self.earlier_at)
-            self.update_last()
-        return n != 1
+                text += ' Save now logs what you typed as a new tasting.'
+            self.message.setText(text)
+            self.moved_at = time.monotonic()
+        self.show_log()
+        return True
+
+    # what the log now holds: the count of the roast chosen, its tastings, and the last one of the method
+    def show_log(self) -> None:
+        item = self.roasts.currentItem()
+        r = self.roast()
+        if item is not None and r is not None:
+            item.setText(self.roast_text(r))
+        self.update_earlier(self.earlier_at)
+        self.update_last()
 
     # The form holds the tasting shown, as it was saved, and Save puts what the form then holds in its place. The
     # roast stays the one chosen: choosing another roast, or Close, leaves the tasting as it was
     def start_correction(self) -> None:
+        if self.moved_at is not None and time.monotonic() - self.moved_at < SETTLE_S:
+            return # a second tap, meant for the tasting that was here: the message says where it went
         e = self.shown_earlier()
         if e is None or self.gone(e):
             return
@@ -755,25 +810,28 @@ class TastingDialog(QDialog):
         try:
             removed = self.log.remove(str(e['id']))
         except OSError as err:
-            self.message.setText(str(err) if isinstance(err, LogDamaged) else f'Not removed: {err}')
-            if self.editing is not None:
-                self.end_correction()
-            self.update_earlier(self.earlier_at) # what the log now holds, whatever that is
-            self.update_last()
+            self.message.setText(str(err) if isinstance(err, (LogDamaged, LogRefused)) else f'Not removed: {err}')
+            if isinstance(err, LogDamaged): # what the log now holds, whatever that is; else nothing was written
+                if self.editing is not None:
+                    self.end_correction()
+                self.show_log()
+            return
+        if not removed: # it left the log in this very moment
+            self.message.setText('Not removed. Try again.')
+            self.gone(e)
             return
         if self.editing is not None and self.editing.get('id') == e.get('id'):
             self.end_correction() # what the form holds is a new tasting now
         text = f"#{roast_key(e.get('roast', ''))} {describe(e)}"
-        self.message.setText(f'Removed: {text}' if removed else 'That tasting was no longer in the log.')
-        item = self.roasts.currentItem()
-        r = self.roast()
-        if item is not None and r is not None:
-            item.setText(self.roast_text(r))
-        self.update_earlier(self.earlier_at)
-        self.update_last()
-        if removed:
-            self.aw.sendmessage(f'Tasting removed: {text}')
-            self.assist.tasting_saved({'removes': e['id']}) # the roast archive keeps the log as it now is
+        unchecked = self.unchecked()
+        self.message.setText(f'Removed{unchecked}: {text}')
+        self.show_log()
+        self.aw.sendmessage(f'Tasting removed{unchecked}: {text}')
+        self.assist.tasting_saved({'removes': e['id']}) # the roast archive keeps the log as it now is
+
+    # said with a change that was written while the log could not be read back
+    def unchecked(self) -> str:
+        return ' (not checked: the log cannot be read just now)' if self.log.refused() else ''
 
     def update_roast(self) -> None:
         if self.editing is not None: # another roast: the tasting that was being corrected is left as it was
@@ -781,6 +839,8 @@ class TastingDialog(QDialog):
             self.message.setText('')
         r = self.roast()
         self.update_earlier()
+        if self.log.refused():
+            self.message.setText('The tasting log could not be read, so tastings may be missing here. Close this and open it again in a moment.')
         if r is None:
             self.roast_info.setText('No roasts found in the roast folder.')
             self.update_last()
@@ -814,7 +874,7 @@ class TastingDialog(QDialog):
             which = 'this bean' if r and normalize_bean(e.get('bean', '')) == normalize_bean(r.get('bean', '')) else 'any bean'
             self.last.setText(f"Last {method.lower()} ({which}, #{roast_key(e.get('roast', ''))}): {describe(e)}")
         else:
-            self.last.setText(f'No earlier {method.lower()} tasting.' if method else '')
+            self.last.setText('' if not method or self.log.refused() else f'No earlier {method.lower()} tasting.')
         self.use_last.setEnabled(self.last_entry is not None)
 
     def fill_last(self) -> None:
@@ -910,20 +970,20 @@ class TastingDialog(QDialog):
         try:
             saved = self.log.replace(str(self.editing.get('id', '')), e) if self.editing is not None else self.log.add(e)
         except OSError as err:
-            self.message.setText(str(err) if isinstance(err, LogDamaged) else f'Not saved: {err}')
+            self.message.setText(str(err) if isinstance(err, (LogDamaged, LogRefused)) else f'Not saved: {err}')
             if isinstance(err, LogDamaged): # what the log now holds, whatever that is; the form keeps what was typed
                 self.end_correction()
                 self.update_earlier()
             return
-        if saved is None: # taken out meanwhile (by an agent, or on another computer that shares the roast folder)
-            self.end_correction()
-            self.update_earlier()
-            self.message.setText('The tasting to correct is no longer in the log: Save again to log this as a new tasting.')
+        if saved is None: # taken out or doubled meanwhile: which, gone() says
+            self.message.setText('Not saved. Try again.')
+            if self.editing is not None:
+                self.gone(self.editing)
             return
         if not correcting: # a correction is of an earlier brew: it is not what the next tasting starts from
             s = QSettings()
             s.setValue('RoastAssist/tastingMethod', e.get('method', ''))
             s.setValue('RoastAssist/tastingGrinder', e.get('grinder', ''))
-        self.aw.sendmessage(f"Tasting {'corrected' if correcting else 'saved'}: #{roast_key(e['roast'])} {describe(saved)}")
+        self.aw.sendmessage(f"Tasting {'corrected' + self.unchecked() if correcting else 'saved'}: #{roast_key(e['roast'])} {describe(saved)}")
         self.assist.tasting_saved(saved)
         self.accept()
