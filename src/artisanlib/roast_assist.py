@@ -84,6 +84,24 @@ CUE_GAP_S: Final[float] = 4.0 # two things due at the same moment are heard as o
 ALERT_SOUNDS: Final[tuple[str, ...]] = ('manual', 'manual2', 'manual3')
 ALERT_REPEAT_S: Final[tuple[float, ...]] = (CUE_REPEAT_S, 8.0, 4.0)
 DROP_ALERT: Final[int] = -1 # the alert for the DROP the roast is aimed at, among the actions' indexes
+# The cooling fan (a switch on the roaster) is to be running before the beans come out: it is asked for this long before
+# the DROP the roast is aimed at, in every roast, like a plan's action. The app cannot see that fan, so a tap on the list
+# says it is on. A plan with an action of its own for it ('Cooling fan on') decides when instead
+COOLING_ALERT: Final[int] = -2
+COOLING_LEAD_S: Final[float] = 60.0
+COOLING_ACTION: Final[dict[str, Any]] = {'do': 'COOLING FAN ON', 'at': 'DROP − 1:00', 'from': 'app', 'sets': {}, 'elements': {}, 'builtin': True}
+
+
+def is_drop_action(action:dict[str, Any]) -> bool:
+    return not controls_of(action) and 'drop' in str(action['do']).lower()
+
+
+def cooling_place(actions:list[dict[str, Any]]) -> int|None:
+    """Where in the list of what is to do the cooling fan belongs: before the first action that says to drop, else at the
+    end. None if the list has an action for the cooling fan already (the plan's own)."""
+    if any('cooling' in str(action['do']).lower() for action in actions):
+        return None
+    return next((n for n, action in enumerate(actions) if is_drop_action(action)), len(actions))
 PREHEAT_ETA_MAX_S: Final[float] = 3600.0 # a time to the charge temperature longer than this is not shown
 # What is heard, as (frequency in Hz, milliseconds) tones. Each kind has a shape of its own, so that it is known
 # without looking: three rising tones for something to do by hand now, two for 'ready', one short one for a change
@@ -1248,7 +1266,10 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
         dismissed = [' + '.join(action_tags(action)) for _, action in self.alerting]
         for i, action in self.alerting:
             self.cue_dismissed.add(i)
-            self.add_note(f"[cue] dismissed, not done: {action['do']} ({action.get('from', 'plan')}, {action['at']})")
+            if action.get('builtin'): # the cooling fan: the tap is how the app is told that it is on
+                self.add_note(f"[cue] acknowledged: {str(action['do']).capitalize()}")
+            else:
+                self.add_note(f"[cue] dismissed, not done: {action['do']} ({action.get('from', 'plan')}, {action['at']})")
         if self.alert_level >= 0 and DROP_ALERT in self.cue_sounded and not self.drop_dismissed and self.drop_expected is not None:
             t = self.roast_time()
             if t is not None and t >= self.drop_expected:
@@ -1427,15 +1448,20 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 self.disarm_auto()
             if qmc.timeindex[6] > 0: # the beans are out: what was still asked for was not done
                 for _, action in self.alerting:
-                    self.add_note(f"[cue] not done: {action['do']} ({action.get('from', 'plan')}, {action['at']})")
+                    if not action.get('builtin'): # the cooling fan: the app does not see whether it was switched on
+                        self.add_note(f"[cue] not done: {action['do']} ({action.get('from', 'plan')}, {action['at']})")
             self.alerting, self.alert_level = [], -1
             for section in self.sections.values():
                 section.set_cue(None, '', False)
             self.mark_elements({})
             self.set_step_cue(False)
             # before the beans go in, the list is the roast to come: every move, with what it waits for
-            self.show_actions([(a, False, None) for a in self.todo_list(self.plan_for(str(qmc.beans or '').strip(), self.weight_in_g()))]
-                if qmc.timeindex[6] <= 0 else [])
+            ahead:list[tuple[dict[str, Any], bool, float|None]] = [(a, False, None)
+                for a in self.todo_list(self.plan_for(str(qmc.beans or '').strip(), self.weight_in_g()))]
+            place = cooling_place([a for a, _, _ in ahead])
+            if place is not None and self.drop_expected is not None:
+                ahead.insert(place, (COOLING_ACTION, False, None))
+            self.show_actions(ahead if qmc.timeindex[6] <= 0 else [])
             self.show_auto()
             return
         todo = self.todo_list(self.plan_for(str(qmc.beans or '').strip(), self.weight_in_g()))
@@ -1455,6 +1481,17 @@ class RoastAssist(QObject): # pyright: ignore[reportGeneralTypeIssues]
                 open_actions.append((i, action, True, 0.0))
             else:
                 open_actions.append((i, action, False, due_in(action, t, bt, et, ror, marks)[1]))
+        # the cooling fan, a minute before the DROP aimed at (counted from first crack once it is marked: before, the DROP
+        # is an estimate that a slow roast would reach long before its beans are done)
+        place = cooling_place(todo)
+        if place is not None and self.drop_expected is not None and COOLING_ALERT not in self.cue_dismissed:
+            start = self.drop_expected - COOLING_LEAD_S
+            cooling_due = marks['fcs'] is not None and t >= start
+            if cooling_due and COOLING_ALERT not in self.cue_due_at:
+                self.aw.sendmessage('NOW: cooling fan on (about a minute to the drop)')
+            at = next((n for n, (_, a, _, _) in enumerate(open_actions) if is_drop_action(a)), len(open_actions))
+            open_actions.insert(at, (COOLING_ALERT, COOLING_ACTION, cooling_due,
+                0.0 if cooling_due else (max(0.0, start - t) if marks['fcs'] is not None else None)))
         def when(action:dict[str, Any], due:bool, eta:float|None) -> str:
             return 'NOW' if due else (f'~{mmss(eta)}' if eta is not None and eta <= ACTION_ETA_SHOWN else str(action['at']))
         # on the controls: the first open action that sets each
