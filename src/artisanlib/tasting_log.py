@@ -94,6 +94,7 @@ class TastingLog:
         # it lists, and the file is read once for all of that (call with the lock held)
         self.read_key:tuple[int, int]|None = None
         self.read_entries:list[dict[str, Any]] = []
+        self.read_failed = False # the last reading of the file ended in an error: it is not what the log holds
 
     # Every line of the file that can be read, as written (call with the lock held). What cannot be read is skipped
     # and stays in the file as it is: a line that is no JSON object (half-written, glued to another, nested too
@@ -102,6 +103,7 @@ class TastingLog:
     # the first line
     def lines(self) -> list[dict[str, Any]]:
         out:list[dict[str, Any]] = []
+        self.read_failed = False
         if not self.path or not os.path.isfile(self.path):
             return out
         try:
@@ -116,7 +118,8 @@ class TastingLog:
                             out.append(e)
                     except (ValueError, RecursionError):
                         _log.debug('tasting log: skipped an unreadable line')
-        except OSError as e:
+        except OSError as e: # held by another program for a moment, as a rule
+            self.read_failed = True
             _log.debug(e)
         return out
 
@@ -162,7 +165,8 @@ class TastingLog:
                 enter(e, len(slots) - 1)
         return [e for e in slots if e is not None]
 
-    # call with the lock held. The file is read again only when its size or its time has changed
+    # call with the lock held. The file is read again only when its size or its time has changed, or when the last
+    # reading failed: a file that could not be read for a moment was listed as empty until it changed
     def current(self) -> list[dict[str, Any]]:
         try:
             st = os.stat(self.path)
@@ -171,7 +175,7 @@ class TastingLog:
             key = None
         if key is None or key != self.read_key:
             self.read_entries = self.resolved(self.lines())
-            self.read_key = key
+            self.read_key = None if self.read_failed else key
         return self.read_entries
 
     # each caller has the tastings to itself: what it does to them changes nothing for the next
@@ -686,11 +690,28 @@ class TastingDialog(QDialog):
         n = len(self.earlier_entries)
         self.update_earlier((self.earlier_at + 1) % n if n else 0) # after the oldest, the newest again
 
+    # Whether the tasting shown can no longer be corrected or taken out. If it has left the log since it was shown
+    # (taken out or corrected by an agent, or on another computer that shares the roast folder), that is said, and
+    # what the log now holds is shown: a tap or a hold is never left without an answer
+    def gone(self, e:dict[str, Any]) -> bool:
+        n = self.log.count(e.get('id'))
+        if n == 0 and e.get('id'):
+            if self.editing is not None:
+                self.end_correction()
+            self.message.setText('That tasting is no longer in the log: it was taken out or corrected elsewhere.')
+            item = self.roasts.currentItem()
+            r = self.roast()
+            if item is not None and r is not None:
+                item.setText(self.roast_text(r))
+            self.update_earlier(self.earlier_at)
+            self.update_last()
+        return n != 1
+
     # The form holds the tasting shown, as it was saved, and Save puts what the form then holds in its place. The
     # roast stays the one chosen: choosing another roast, or Close, leaves the tasting as it was
     def start_correction(self) -> None:
         e = self.shown_earlier()
-        if e is None or self.log.count(e.get('id')) != 1:
+        if e is None or self.gone(e):
             return
         self.editing = e
         self.older_button.setVisible(False) # the tasting shown above stays this one until the correction is over
@@ -729,7 +750,7 @@ class TastingDialog(QDialog):
     # held: the tasting shown is taken out of the log (its line stays in the file, see TastingLog.remove)
     def remove_shown(self) -> None:
         e = self.shown_earlier()
-        if e is None or self.log.count(e.get('id')) != 1:
+        if e is None or self.gone(e):
             return
         try:
             removed = self.log.remove(str(e['id']))

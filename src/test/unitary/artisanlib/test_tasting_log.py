@@ -654,3 +654,57 @@ def test_a_correction_is_of_the_day_it_was_tasted_and_is_not_what_the_next_tasti
     now = log.entries()[0]
     assert now['recorded'] == '2026-12-20T10:00:00+00:00' and now['corrected'] != now['recorded'] and now['days_off_roast'] == 2
     assert FakeSettings.values == {} # the method and the grinder remembered for the next tasting are not the corrected one's
+
+
+# ---- from the second look of the blind review (2026-12-28)
+
+def test_a_log_that_cannot_be_read_for_a_moment_is_read_again(opened:Any, log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
+    # another program holds the file for an instant (a sync, a virus scanner): the empty reading of that instant is
+    # not kept as what the log holds
+    first = log.add(brew())
+    def held(*_:Any, **__:Any) -> Any:
+        raise PermissionError(13, 'made up: the file is held by another program')
+    monkeypatch.setattr(tasting_log, 'open', held, raising=False)
+    assert log.entries() == [] # nothing can be read just now
+    monkeypatch.delattr(tasting_log, 'open')
+    assert [e['id'] for e in log.entries()] == [first['id']] # the file is as it was: so is what is listed
+    dlg = opened()
+    assert 'Tasted before (1 of 1)' in dlg.earlier.full and '1 tasting' in dlg.roasts.item(0).text()
+
+
+def test_a_reading_that_worked_is_still_kept(log:TastingLog, monkeypatch:pytest.MonkeyPatch) -> None:
+    log.add(brew())
+    reads:list[int] = []
+    real = TastingLog.lines
+    def counted(self:TastingLog) -> list[dict[str, Any]]:
+        reads.append(1)
+        return real(self)
+    monkeypatch.setattr(TastingLog, 'lines', counted)
+    for _ in range(5):
+        assert len(log.entries()) == 1
+    assert len(reads) == 1
+
+
+def test_a_hold_on_a_tasting_taken_out_elsewhere_says_so(opened:Any, log:TastingLog) -> None:
+    first, second = log.add(brew()), log.add(brew(method='Pour-over'))
+    dlg = opened()
+    assert 'Pour-over' in dlg.earlier.full
+    TastingLog(log.path).remove(second['id']) # by an agent, or on another computer that shares the roast folder
+    dlg.remove_button.acted.emit()
+    assert 'no longer in the log' in dlg.message.text() and 'Removed' not in dlg.message.text()
+    assert [e['id'] for e in log.entries()] == [first['id']] # the other one is not touched
+    assert 'Tasted before (1 of 1)' in dlg.earlier.full and 'Espresso' in dlg.earlier.full # and what is shown is what is there
+    assert '1 tasting' in dlg.roasts.item(0).text() and '2 tastings' not in dlg.roasts.item(0).text()
+    assert dlg.saved_stub == [] and dlg.aw_stub.messages == []
+
+
+def test_correct_on_a_tasting_taken_out_elsewhere_says_so(opened:Any, log:TastingLog) -> None:
+    only = log.add(brew())
+    dlg = opened()
+    TastingLog(log.path).remove(only['id'])
+    dlg.start_correction()
+    assert dlg.editing is None and 'no longer in the log' in dlg.message.text()
+    assert dlg.earlier.isHidden() and dlg.correct_button.isHidden() and 'correction' not in dlg.save_button.text().lower()
+    dlg.fields['dose_g'].setText('18')
+    dlg.save() # the form is a new tasting
+    assert len(log.entries()) == 1 and 'replaces' not in log.entries()[0]
